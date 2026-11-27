@@ -66,3 +66,22 @@ $pdf = '../真实的招标文件/Skill独立复测-水印与表格/样页-原第
 ```
 
 四个独立代理上下文仅接收虚构样本提取文本和 Skill 说明，不接收预期页码、段落号或结论。INFO 节点为 scope.received、model.requested、scope.submitted、model.completed 和 scope.passed。按 trace、format、case、elapsed_ms 关联。model.failed 时检查接口和访问权限，scope.failed 时对照模型判定 JSON 及提取证据。每个用例单独写模型判定和比对结果，避免将未通过样本记为成功。
+
+## 三个真实项目的本地比对
+
+本例使用离线固定工具调用模型调度 Skill，原文、坐标和合同内容留在本机。先运行提取，再运行比较。招标路径按相邻工作区三个项目查找，物理页与 Word 段落范围依据已核对的原件目录和正文标题配置。
+
+```powershell
+& $python real_contract_run.py old extract --skill $skill
+& $python real_contract_run.py old compare --skill $skill
+```
+
+项目标识 d 为海淀 D 地块，old 为海淀老旧小区，tongzhou 为永乐路。永乐路旧版 DOC 先在本机 Word 中只读转换为 DOCX，输出置于 AgentScope完整比对/招标转档.docx。该环境未安装 LibreOffice，此次转档使用 Word COM。已有输出时先按项目归档原结果，再重跑对应阶段。
+
+本地对齐器按四组成及附件角色隔离原文，用文本锚点对齐，保留原文块和来源。填写值需要模板证据及可定位的合同边界。无法配对、矢量字形或排除有疑点时进入 comparison.json 的待核清单。通用条款未附或引用时记录材料状态。审查摘要和包内比对结果均落在项目的 AgentScope完整比对 子目录。
+
+| 阶段 | 级别、事件及排查 |
+| --- | --- |
+| 输入 | INFO request.received、skill.registered，ERROR request.rejected 时核对项目和 Skill 目录。 |
+| 包内处理 | INFO skill.read、script.started、script.progress、script.completed，长矢量页等待查看 child_event。ERROR script.failed 时检查依赖、源文件和输出是否已存在。script.interrupted 表示超时或取消并清理脚本进程。 |
+| 对齐和交付 | INFO alignment.started、alignment.completed、delivery.completed。ERROR agent.failed 和 delivery.missing 依同一 trace 回看阶段及输出。alignment.prepared 和 alignment.delivered 附项目、对齐数、候选数或待核数，仅输出统计。 |
