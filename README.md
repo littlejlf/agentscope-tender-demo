@@ -32,3 +32,25 @@ $pdf = '../真实的招标文件/Skill独立复测-水印与表格/样页-原第
 | 3 | INFO 样本核对和交付。错误时记录核对失败、缺失产物 | 汇总 status、pages、watermarks_removed、tables、underlines、pending。partial 表示仍有待核对项。 |
 
 日志仅输出状态和计数，不输出密钥、提示词或 PDF 正文。按 trace 关联三个步骤。磁盘中的模板和 JSON 保留文本与坐标证据。
+
+## PDF 和 Word 合同范围回归
+
+在示例目录使用已配置的虚拟环境。样本基于相邻的“招标合同综合测试样本”目录，执行一次生成器会创建 AgentScope范围测试，若目录已有样本可直接使用。
+
+```powershell
+& $python build_scope_fixtures.py
+& $python scope_compare_test.py word --skill $skill --out output-scope-word
+& $python scope_compare_test.py pdf --skill $skill --out output-scope-pdf --vector-font C:/Windows/Fonts/simhei.ttf
+```
+
+如需百炼真实联调，先配置 DASHSCOPE_API_KEY，再在比较命令末尾加上 --model deepseek-v4.1-flash。模型按流程调用工具，模型输入只有 Skill 说明和工具摘要。PDF、DOCX 和所有提取结果留在本地。
+
+回归用两个包内提取入口和同一个 compare_units.py。样本的范围识别基于实际章节标题和 PDF 物理页，字段对齐用样本专用映射与已审 Word 回归清单。采购章的“信息项A：采购登记中心”参与陷阱取证，协议书留空，合同填“合同履约中心”。正确范围下该项为 unchanged。反向对照故意采用采购章同名值，预期产生一项变化。PDF 预期 8 处固定差异、11 个排除范围和 1 项待复核。Word 预期 6 处固定差异和 10 个排除范围。PDF 细矢量线仅比较已确认的固定单位，数字边界保留待核对。Word 样本为 DOCX。
+
+| 回归日志阶段 | 节点和排查 |
+| --- | --- |
+| 步骤 1 | INFO 校验样本、注册 Skill。ERROR 检查新输出目录、源文件和模型配置。 |
+| 步骤 2 | INFO 模型请求及有效回包、两份提取落盘、范围对齐、比对断言。ERROR 检查包内依赖、输入页、对齐或模型状态码。超时或取消会回收脚本进程。 |
+| 步骤 3 | INFO 交付结果。ERROR 缺少验收摘要时按同一 trace 回查前序节点。 |
+
+输出的验收摘要包含误报数量、故意越界的对照结果及待核对项。日志只输出 trace、elapsed_ms、阶段和统计。
