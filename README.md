@@ -54,3 +54,15 @@ $pdf = '../真实的招标文件/Skill独立复测-水印与表格/样页-原第
 | 步骤 3 | INFO 交付结果。ERROR 缺少验收摘要时按同一 trace 回查前序节点。 |
 
 输出的验收摘要包含误报数量、故意越界的对照结果及待核对项。日志只输出 trace、elapsed_ms、阶段和统计。
+
+### 自动定位模板补测
+
+先完成上一节两组真实联调，结果目录分别命名为 PDF联调结果 和 Word联调结果，放在样本的 AgentScope范围测试 目录。再运行 build_scope_holdout.py 生成缺项变体。PDF 变体多一个带目录的封面并删除模板字段，Word 变体加入采购目录提示并删除模板字段。保留采购章节和合同两侧的同名值。
+
+用包内 pdf_extract.py 对缺项 PDF 提取物理页 1–6，指定样本字体 simhei.ttf，写入 自动范围补测/PDF缺项提取。用 word_extract.py 读取缺项 DOCX，写入 自动范围补测/Word缺项提取。配置 DASHSCOPE_API_KEY 后执行：
+
+```powershell
+& $python scope_discovery_test.py $skill
+```
+
+四个独立代理上下文仅接收虚构样本提取文本和 Skill 说明，不接收预期页码、段落号或结论。INFO 节点为 scope.received、model.requested、scope.submitted、model.completed 和 scope.passed。按 trace、format、case、elapsed_ms 关联。model.failed 时检查接口和访问权限，scope.failed 时对照模型判定 JSON 及提取证据。每个用例单独写模型判定和比对结果，避免将未通过样本记为成功。
