@@ -276,6 +276,10 @@ async def run(args):
         except (KeyError, TypeError, AttributeError):
             log(2, "报告结构不完整，已要求代理补充", "review.validation_rejected")
             return response({"error": "请按 submit_review 的约定补全字段与证据结构"})
+        result["excluded_count"] = len(result["exclusions"])
+        result["difference_count"] = len(result["differences"])
+        result["review_mode"] = "agent_autonomous"
+        result["reviewer_model"] = args.model
         result["source_scope"] = dict(scope)
         result["source_files"] = {"template": str(args.template.resolve()),
                                   "contract": str(args.contract.resolve())}
