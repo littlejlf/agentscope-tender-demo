@@ -85,3 +85,19 @@ $pdf = '../真实的招标文件/Skill独立复测-水印与表格/样页-原第
 | 输入 | INFO request.received、skill.registered，ERROR request.rejected 时核对项目和 Skill 目录。 |
 | 包内处理 | INFO skill.read、script.started、script.progress、script.completed，长矢量页等待查看 child_event。ERROR script.failed 时检查依赖、源文件和输出是否已存在。script.interrupted 表示超时或取消并清理脚本进程。 |
 | 对齐和交付 | INFO alignment.started、alignment.completed、delivery.completed。ERROR agent.failed 和 delivery.missing 依同一 trace 回看阶段及输出。alignment.prepared 和 alignment.delivered 附项目、对齐数、候选数或待核数，仅输出统计。 |
+
+## 合同附件的新比较口径
+
+2026年11月30日起，附件范围先按合同模板正文核实，目录仅导航。协议书单列，其他附件份数在清单中统计。同一角色附件结合正文用途匹配，改号保留映射。合同多出或缺少的附件直接列名称，投标格式及招标其他章节的同名附件排除。
+
+附件表格核对字段名，先合并同一单元格的所有段落、自动折行和空白。值格与数据行跳过。真实样本的字段提取由 real_attachment_review.py 按已核范围及表头或标签格生成，比较调用 Skill 包内 compare_attachments.py。协议书及通用、专用条款仍按固定文字和确认排除范围比较。
+
+```powershell
+& $python real_contract_run.py tongzhou attachments --skill $skill
+```
+
+若直接运行 compare，工具会先构建附件清单和字段，再完成其他组成比较。输出在原件目录的 AgentScope附件规则更新，主 comparison.json 同步引用结果。现有结果需先归档后重跑。其他附件数量不重复统计已单列的协议书。
+
+新增 INFO 节点为 attachments.started、attachments.completed，附 added、missing、pending。包内事件 attachments.accepted、attachments.compared、attachments.written 通过 script.progress 串联。ERROR 仍按 script.failed 或 agent.failed 定位阶段。缺角色映射、字段覆盖不完整时保留待核，排查合同范围、表格结构及身份材料。
+
+已验证三组真实材料的新规则重跑。永乐路三张已配对附件表的字段名全部一致，原材料表同格分段不会造成字段差异。永乐路合同人员表在招标合同模板范围外存在相近表格，本次仍列合同多出，范围外候选可在附件输入和 out_of_scope 核查。仅列标题的附件注明正文未附。

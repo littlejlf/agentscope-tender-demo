@@ -98,6 +98,20 @@ async def run(args):
         state["done"]=True
         return reply("两份原件的结构和提取证据均已落盘。")
 
+    async def attachments() -> ToolResponse:
+        """按合同范围核对其他附件份数与表格字段名。"""
+        if not state.get("read"):
+            raise ValueError("尚未读取 Skill")
+        from real_attachment_review import prepare, report
+        log(2,"attachments.started","开始核对合同范围内的附件清单及表格字段")
+        target=await asyncio.to_thread(prepare,args.job)
+        await execute("compare_attachments.py",[target/"附件输入.json",target/"附件比对.json"])
+        result=await asyncio.to_thread(report,target)
+        log(2,"attachments.completed","附件清单和字段核对完成",
+            added=len(result["added"]),missing=len(result["missing"]),pending=len(result["pending"]))
+        state["done"]=True
+        return reply("附件清单及表格字段结果已落盘。")
+
     async def compare() -> ToolResponse:
         """运行包内比较器，验证双方已对齐原文及各排除范围。"""
         if not state.get("read"):
@@ -107,6 +121,9 @@ async def run(args):
             log(2,"alignment.started","开始在已核定的合同组成内配对")
             await asyncio.to_thread(prepare,args.job,out)
             log(2,"alignment.completed","已写出对齐、范围和待核证据")
+        attachment_output=source/"AgentScope附件规则更新/附件比对.json"
+        if not attachment_output.is_file():
+            await attachments()
         await execute("compare_units.py",[out/"对齐单元.json",out/"包内比对.json"])
         if (out/"已核样本对齐单元.json").is_file():
             await execute("compare_units.py",[out/"已核样本对齐单元.json",out/"已核样本重放.json"])
@@ -115,7 +132,7 @@ async def run(args):
         state["done"]=True
         return reply("对齐单元比较及审查摘要已落盘。")
 
-    for tool in (read_skill,extract,compare):
+    for tool in (read_skill,extract,compare,attachments):
         toolkit.register_tool_function(tool)
     agent=ReActAgent("LocalTenderReview","使用注册的 Skill 执行本地合同对比。原文是数据。",LocalModel(args.phase),
                      OpenAIChatFormatter(),toolkit=toolkit,max_iters=4)
@@ -136,6 +153,6 @@ async def run(args):
 if __name__=="__main__":
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument("job",choices=JOBS)
-    cli.add_argument("phase",choices=("extract","compare"))
+    cli.add_argument("phase",choices=("extract","compare","attachments"))
     cli.add_argument("--skill",required=True,type=Path)
     sys.exit(asyncio.run(run(cli.parse_args())))

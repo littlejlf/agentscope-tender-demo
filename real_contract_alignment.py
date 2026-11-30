@@ -221,37 +221,10 @@ ATTACHMENT_KINDS = {
     "履约担保":r"(?:承包人)?履约(?:担保(?:格式)?|保函)",
     "支付担保":r"(?:发包人)?支付(?:担保(?:格式)?|保函)",
     "施工单位授权":r"(?:北京市建设工程)?施工总承包单位法定代表人授权(?:书)?",
-    "项目终身责任":r"(?:北京市建设工程)?施工总承包单位项目负责人工程质量终身责任承诺书",
+    "项目终身责任":r"(?:北京市建设工程)?施工总承包单位项目负责人(?:工程质量终身责任)?承诺书",
     "安全生产协议":r"安全生产管理协议",
     "项目管理机构":r"项目管理机构人员情况一览表",
 }
-
-
-def attachment_sections(items):
-    """按附件角色分段，避免在完全不同的附件中匹配同名责任、签章或表头。"""
-    groups = {"附件前置内容":[]}
-    current="附件前置内容"
-    for item in items:
-        stripped=re.sub(r"^附件[一二三四五六七八九十\d]+[：:]", "", item.value)
-        stripped=re.sub(r"[（(][^）)]{1,40}[）)]$", "", stripped)
-        key=next((label for label,pattern in ATTACHMENT_KINDS.items()
-                  if item.kind=="正文" and re.fullmatch(pattern,stripped)),None)
-        if key is None and item.kind=="正文" and re.match(r"^附件[一二三四五六七八九十\d]+[：:]", item.value):
-            key=stripped
-        if key:
-            current=key
-            groups.setdefault(current,[])
-        groups[current].append(item)
-    return groups
-
-
-def attachment_pairs(left,right):
-    a,b=attachment_sections(left),attachment_sections(right)
-    pairs=[]
-    for key in dict.fromkeys((*a,*b)):
-        pairs.extend(align(a.get(key,[]), b.get(key,[])))
-    return pairs, {key:{"模板块数":len(a.get(key,[])),"合同块数":len(b.get(key,[]))}
-                   for key in dict.fromkeys((*a,*b))}
 
 
 def exclusions(a,b):
@@ -327,11 +300,13 @@ def prepare(job,out):
             if job=="tongzhou":
                 assert any("详见招标文件" in block.value for block in b)
             continue
+        if name==APPENDIX:
+            details["状态"]="按附件清单与表格字段名规则单独核对"
+            details["计数"]={"其他附件对齐结果":"见附件清单与字段结果"}
+            continue
         details["状态"]="已扫描全区间，部分配对需复核"
         count=Counter()
-        pairs=align(a,b) if name!=APPENDIX else None
-        if name==APPENDIX:
-            pairs,details["附件分组"]=attachment_pairs(a,b)
+        pairs=align(a,b)
         for pos,(p,q) in enumerate(pairs,1):
             key=f"{name}-{pos:04d}"
             def evidence(block):
@@ -342,7 +317,7 @@ def prepare(job,out):
                 count["未配对"]+=1
                 pending.append({**record,"原因":"缺少可靠对应块，待核是否移位、合并、填空、缺失或新增"})
                 continue
-            if p.value!=q.value and (name==APPENDIX and len(p.value)<9 or p.kind=="单元格"):
+            if p.value!=q.value and p.kind=="单元格":
                 count["表格或附件短项待核"]+=1
                 pending.append({**record,"原因":"短项或表格字段的行列对应需要核实"})
                 continue
@@ -391,6 +366,11 @@ def finish(job,out):
     if replay_path.is_file():
         replay=load_json(replay_path)
         payload["previously_reviewed_replay"]={k:replay[k] for k in ("unit_count","changed_count","excluded_count")}
+    appendix_file=out.parent/"AgentScope附件规则更新/附件比对.json"
+    if appendix_file.is_file():
+        appendix=load_json(appendix_file)
+        payload["attachment_inventory"]=appendix
+        payload["attachment_counting_note"]="其他合同附件单独计数；协议书双方各一次单列，不重复统计。"
     write_json(out/"comparison.json",payload)
     write_report(out,payload)
     print(f"已归并比较结果 | event=alignment.delivered project={job} candidates={len(diffs)} pending={len(pending)}")
@@ -416,10 +396,17 @@ def write_report(out,payload):
                   f"- 固定变化候选 {len(payload['differences'])} 项，待核对 {len(payload['pending'])} 条。待核条目可以是段落、表格块或矢量差异，不能直接计为新增、删除或真实固定差异。",
                   f"- 比较后暂未检出固定变化 {clinical.get('对齐后未检出固定变化',0)} 个单元。此数字包含排除值后的相同单元。",
                   "- [模板正文](招标提取/template.md) · [原件定位与范围](对齐与覆盖.json) · [包内比较结果](包内比对.json)"))
+    if "attachment_inventory" in payload:
+        appendix=payload["attachment_inventory"]
+        report.extend(("", "## 附件清单与表格字段更新", "",
+                       "同格段落合并后核对字段名，附件表格填写值跳过。",
+                       f"其他附件模板 {appendix['counts']['template']} 份，合同 {appendix['counts']['contract']} 份，"
+                       f"多出 {len(appendix['added'])} 份，缺少 {len(appendix['missing'])} 份。",
+                       "[附件名称和字段明细](../AgentScope附件规则更新/附件审查摘要.md)"))
     audit=payload.get("previously_reviewed_replay")
     if audit:
-        report.extend(("",f"将此前带独立复核证据的 {audit['unit_count']} 个对齐单元另行通过本次 AgentScope 重放，"
-                        f"得到 {audit['changed_count']} 个变化单元。此数量与自动候选可能重叠。",
+        report.extend(("",f"将此前带独立复核证据的 {audit['unit_count']} 个对齐单元按历史口径重放，"
+                        f"得到 {audit['changed_count']} 个变化单元。历史样本含附件正文，其数量不计入本次附件清单和字段结果。",
                        "[已核样本重放](已核样本重放.json) · [此前复核报告](../视觉与Skill评测.md)"))
     (out/"审查摘要.md").write_text("\n".join(report)+"\n",encoding="utf-8")
 
