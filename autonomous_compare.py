@@ -251,7 +251,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--template", type=Path, required=True)
     parser.add_argument("--contract", type=Path, required=True)
-    parser.add_argument("--skill", type=Path, required=True)
+    parser.add_argument("--skill", type=Path, default=Path(__file__).resolve().parent / "skills/tender-contract-compare")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--previous-review", type=Path, help="可选的上轮报告路径，供代理自主回读")
     parser.add_argument("--http-transport", choices=("async", "sync-thread"), default="async")

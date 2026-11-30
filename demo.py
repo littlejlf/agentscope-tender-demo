@@ -184,7 +184,7 @@ async def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--skill", type=Path, required=True)
+    parser.add_argument("--skill", type=Path, default=Path(__file__).resolve().parent / "skills/tender-contract-compare")
     parser.add_argument("--pdf", type=Path, required=True)
     parser.add_argument("--pages", required=True, help="PDF 物理页，例如 1-4")
     parser.add_argument("--out", type=Path, required=True, help="尚不存在的输出目录")

@@ -1,5 +1,7 @@
 # AgentScope 招标合同 Skill 示例
 
+全部项目实现位于本目录：`skills/tender-contract-compare/` 是完整Skill（SKILL.md、references、scripts、依赖说明），`autonomous_compare.py` 是AgentScope入口，`review_contract.py`、`review_delivery.py` 是报告约定和交付检查，`evaluate_review.py` 是离线评分。`test-materials/` 保存本地合同与隔离答案，不纳入Git。各CLI的Skill默认指向脚本所在目录的随项目Skill；可用--skill显式覆盖。测试命令设置 `$skill = Join-Path $PWD 'skills/tender-contract-compare'`。已有PowerShell窗口须重新设置该变量；搬迁项目后沿用新目录即可，系统字体、Python依赖、DOC转换器等运行环境仍需按Skill依赖说明准备。
+
 当前内置工具入口为 autonomous_compare.py，报告结构为1.0；离线评分入口为 evaluate_review.py。完整命令、人工判分约定、公式及错误案例输出见 [运行与评分](docs/运行与评分.md)。评分端不调用模型；答案只供离线验收。结构校验通过不代表语义正确。新增评分日志含接收、等待人工核定、校验通过、完成、拒绝和异常节点；字段与排查见该文档。
 
 报告交付失败现区分具体原因；代理末次回复保存到本次输出目录agent-final-N.json，并在同一上下文最多补交2次，沿用总超时。delivery.checked/retry/missing与run.json的delivery_state用于定位交付阶段，不代表审查语义验收。该文件可能含合同引文，不输出至控制台。
@@ -10,7 +12,7 @@
 从此目录在 PowerShell 运行。
 
 ```powershell
-$skill = Join-Path $HOME '.codex/skills/tender-contract-compare'
+$skill = Join-Path $PWD 'skills/tender-contract-compare'
 py -3.12 -m venv .venv
 $python = '.\.venv\Scripts\python.exe'
 & $python -m pip install -r requirements.txt -r "$skill/scripts/requirements.txt"

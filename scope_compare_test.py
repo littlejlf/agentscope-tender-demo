@@ -313,7 +313,7 @@ async def run(args):
 if __name__ == "__main__":
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument("kind",choices=("pdf","word"))
-    cli.add_argument("--skill",type=Path,required=True)
+    cli.add_argument("--skill",type=Path,default=Path(__file__).resolve().parent / "skills/tender-contract-compare")
     cli.add_argument("--out",type=Path,required=True)
     cli.add_argument("--vector-font",type=Path)
     cli.add_argument("--model")

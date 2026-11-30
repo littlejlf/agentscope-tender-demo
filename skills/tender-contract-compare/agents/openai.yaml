@@ -1,0 +1,3 @@
+interface:
+  display_name: "招标合同模板提取与比对"
+  short_description: "提取四类合同材料，与合同正本比对并排除已确认的下划线及语义空栏"
