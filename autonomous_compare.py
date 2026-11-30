@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sys
 import traceback
+from review_contract import REPORT_INSTRUCTION, validate_report
 from time import monotonic
 from uuid import uuid4
 
@@ -167,7 +168,7 @@ async def run(args):
                     "差异附双方文件位置与原文引文，并说明四个合同组成的实际覆盖和未决问题。"
                     "用内置工具把最终结果保存到指定的comparison.json，正常填写放exclusions，"
                     "同用途附件映射放attachment_mapping，未决问题放pending。status说明complete或partial。"
-                    "工具返回错误时自行排查和调整；完成后回读结果，确认保存成功。"),
+                    "工具返回错误时自行排查和调整；完成后回读结果，确认保存成功。" + REPORT_INSTRUCTION),
         model=model, formatter=OpenAIChatFormatter(), toolkit=toolkit, max_iters=args.max_iters,
     )
     agent.set_console_output_enabled(False)
@@ -232,8 +233,9 @@ async def run(args):
         report = json.loads((args.out / "comparison.json").read_text(encoding="utf-8-sig"))
         if not isinstance(report, dict):
             raise ValueError("结果须为JSON对象")
+        validate_report(report)
     except (OSError, ValueError):
-        log(3, "代理已结束，但未交付可读JSON报告，请检查输出文件", "delivery.missing", "ERROR")
+        log(3, "代理已结束，但报告缺失、JSON不可读或结构不符合1.0约定，请检查输出文件与格式说明", "delivery.missing", "ERROR")
         return 1
     report_status = report.get("status")
     report_status = report_status if report_status in {"complete", "partial"} else "unspecified"
