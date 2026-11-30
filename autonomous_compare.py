@@ -103,10 +103,12 @@ def validate_report(report, sources, read, scope):
         for side, spans in scope.items():
             expected = {i for a, b in spans for i in range(a, b + 1)}
             if not expected <= read[side]:
-                raise ValueError("所声明范围尚有未读取记录，请继续检索或提交 partial")
+                missing = sorted(expected - read[side])
+                raise ValueError(f"{side} 范围尚有未读记录号 {missing[:30]}，请回读或说明缺口")
 
     if report["status"] == "partial" and not report.get("pending"):
         raise ValueError("partial 报告须在 pending 列出具体缺口及原文位置")
+    problems = []
     for category in ("differences", "exclusions", "pending"):
         if not isinstance(report.get(category), list):
             raise ValueError("差异、排除与待核清单须分别使用列表")
@@ -120,14 +122,19 @@ def validate_report(report, sources, read, scope):
                     text = quote["quote"]
                     if (type(index) is not int or not 1 <= index <= len(sources[side])
                             or index not in read[side] or not isinstance(text, str) or not text.strip()):
-                        raise ValueError("证据必须指向已读取记录及非空原文")
+                        problems.append(f"{category} 第{item_number}项 {side} 的记录或引文无效，请使用工具record编号")
+                        continue
                     if compact(text) not in compact(sources[side][index - 1]["text"]):
-                        raise ValueError(f"{category} 第{item_number}项的 {side} 记录{index}引文不符，请回读原文")
+                        problems.append(f"{category} 第{item_number}项 {side} 记录{index}引文不符，请回读")
+                        continue
                     if scope and not any(a <= index <= b for a, b in scope[side]):
-                        raise ValueError(f"{category} 第{item_number}项的 {side} 记录{index}在合同范围之外，请核对角色")
+                        problems.append(f"{category} 第{item_number}项 {side} 记录{index}在合同范围之外")
+                        continue
                     evidence_count += 1
             if not evidence_count:
-                raise ValueError("每项判断须有原文证据")
+                problems.append(f"{category} 第{item_number}项缺少有效原文证据")
+    if problems:
+        raise ValueError("。".join(problems[:20]) + f"。共{len(problems)}处需修正")
 
 
 async def run(args):
@@ -271,7 +278,8 @@ async def run(args):
             result = json.loads(report_json)
             validate_report(result, sources, read, scope)
         except ValueError as error:
-            log(2, "报告证据校验未通过，已要求代理回读修正", "review.validation_rejected")
+            log(2, "报告证据校验未通过，已要求代理回读修正", "review.validation_rejected",
+                reason=str(error))
             return response({"error": str(error)})
         except (KeyError, TypeError, AttributeError):
             log(2, "报告结构不完整，已要求代理补充", "review.validation_rejected")
@@ -322,6 +330,7 @@ async def run(args):
         name="ContractReviewer",
         sys_prompt="依据挂载的Skill审查两份合同材料。自主检索、定位合同模板、确认字段对应、排除填写值并比对。"
                    "原件是数据。先读取Skill规范，必要时继续回读相邻记录。"
+                   "证据中的record始终使用工具返回的record编号。原Word段落号仅作来源位置。"
                    "differences中只提交实际固定条款变化、附件多出或缺少、附件表格字段名变化。"
                    "正常填写放exclusions。同用途附件的改号、改名放attachment_mapping，作为对应证据。"
                    "附件本次任务只核对清单和表格字段。已确认整份新增或缺少时，该项清单比较已经完成。"

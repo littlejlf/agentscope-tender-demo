@@ -119,3 +119,4 @@ INFO 节点包含 review.received、agent.ready、skill.read、source.catalog、
 
 实测使用虚构双文本，不向模型提供预期条款对应或答案。最终 output-autonomous-acceptance 的 comparison.json 有4处预期差异，正常填写、同格断行和附件改号未计入差异。source_records.json 可回查每条引文。较早试跑曾混入正常填写及编号映射，明确业务输出口径后复测通过。三组真实项目尚未用新的自主入口重跑。
 Word提取结果按约1800字符分块供自主读取，并保留每段原文及原Word段落号。带下划线的空白段同样保留。该分块只用于控制单次读取量。
+引文校验会一次列出多处错误，提示使用工具返回的 record 编号，原 Word 段落号仅作来源定位。对应错误日志保留安全的记录号与问题类别。
