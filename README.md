@@ -1,5 +1,6 @@
 # AgentScope 招标合同 Skill 示例
 
+当前真实项目 compare 入口已改为模型自主检索比较。配置 DASHSCOPE_API_KEY 后运行 real_contract_run.py 的 compare 阶段，结果写入各项目 AgentScope自主比对。模型按需读取的文本会发送至所配置的百炼端点。此前完整比对目录保留历史规则结果。
 在 Python 3.12 和 AgentScope 1.0.18 上运行。示例通过 Toolkit.register_agent_skill 注册整个目录，ReActAgent 自动注入 Skill 元数据。两个工具分别读取已注册的 SKILL.md、运行固定的包内 PDF 入口。PDF、物理页范围和输出目录由调用方指定。提取在本地进行，模型只收到 Skill 说明及状态和计数。
 
 从此目录在 PowerShell 运行。
@@ -69,7 +70,7 @@ $pdf = '../真实的招标文件/Skill独立复测-水印与表格/样页-原第
 
 ## 三个真实项目的本地比对
 
-本例使用离线固定工具调用模型调度 Skill，原文、坐标和合同内容留在本机。先运行提取，再运行比较。招标路径按相邻工作区三个项目查找，物理页与 Word 段落范围依据已核对的原件目录和正文标题配置。
+提取阶段使用本地固定工具调用模型调度 Skill。比较阶段调用自主代理，由代理选择检索和阅读并输出结果。招标路径按相邻工作区三个项目查找，物理页与 Word 段落范围依据已核对的原件目录和正文标题配置。
 
 ```powershell
 & $python real_contract_run.py old extract --skill $skill
@@ -78,7 +79,7 @@ $pdf = '../真实的招标文件/Skill独立复测-水印与表格/样页-原第
 
 项目标识 d 为海淀 D 地块，old 为海淀老旧小区，tongzhou 为永乐路。永乐路旧版 DOC 先在本机 Word 中只读转换为 DOCX，输出置于 AgentScope完整比对/招标转档.docx。该环境未安装 LibreOffice，此次转档使用 Word COM。已有输出时先按项目归档原结果，再重跑对应阶段。
 
-本地对齐器按四组成及附件角色隔离原文，用文本锚点对齐，保留原文块和来源。填写值需要模板证据及可定位的合同边界。无法配对、矢量字形或排除有疑点时进入 comparison.json 的待核清单。通用条款未附或引用时记录材料状态。审查摘要和包内比对结果均落在项目的 AgentScope完整比对 子目录。
+历史本地对齐器按四组成及附件角色隔离原文，旧产物保留用于回查。填写值需要模板证据及可定位的合同边界。无法配对、矢量字形或排除有疑点时进入 comparison.json 的待核清单。通用条款未附或引用时记录材料状态。审查摘要和包内比对结果均落在项目的 AgentScope完整比对 子目录。
 
 | 阶段 | 级别、事件及排查 |
 | --- | --- |
@@ -101,3 +102,19 @@ $pdf = '../真实的招标文件/Skill独立复测-水印与表格/样页-原第
 新增 INFO 节点为 attachments.started、attachments.completed，附 added、missing、pending。包内事件 attachments.accepted、attachments.compared、attachments.written 通过 script.progress 串联。ERROR 仍按 script.failed 或 agent.failed 定位阶段。缺角色映射、字段覆盖不完整时保留待核，排查合同范围、表格结构及身份材料。
 
 已验证三组真实材料的新规则重跑。永乐路三张已配对附件表的字段名全部一致，原材料表同格分段不会造成字段差异。永乐路合同人员表在招标合同模板范围外存在相近表格，本次仍列合同多出，范围外候选可在附件输入和 out_of_scope 核查。仅列标题的附件注明正文未附。
+
+## 代理自主检索比较入口
+
+本轮新增 autonomous_compare.py。Agent 读取 Skill，浏览或检索两份原文，再自主确认范围、字段对应和差异。real_contract_run.py 的 compare 默认转入本入口，历史规则代码和产物保留用于回查。
+
+输入可用 UTF-8 文本、Markdown、Skill 输出的 extraction.json 或其所在目录。工具提供 source_catalog、search_text、read_records、declare_scope、submit_review。读取返回原文、位置及可用下划线证据。条款对应、空栏判断、附件映射和差异由模型决定，结果提交时回查引文、已读记录及声明范围。模型输出 partial 时保留具体缺口。
+
+```powershell
+& $python autonomous_compare.py --template fixtures/autonomous/招标文本.txt --contract fixtures/autonomous/合同文本.txt --skill $skill --out output-autonomous
+```
+
+模型为 deepseek-v4.1-flash，使用 DASHSCOPE_API_KEY，默认端点为百炼 OpenAI 兼容接口。此入口会将代理读取的原文发送给所配置模型。--max-iters 和 --timeout 控制任务上限，超时或代理没有成功提交报告时返回失败。
+
+INFO 节点包含 review.received、agent.ready、skill.read、source.catalog、source.searched、source.read、scope.declared、model.requested、model.responded、review.saved 和 review.completed。事件附 trace、elapsed_ms、记录数量及安全状态。模型、超时、取消、证据拒绝和缺少结果分别记录 model.failed、review.timeout、review.cancelled、review.validation_rejected、review.missing。错误时回查停止阶段、范围及引文；日志仅输出计数和状态。正文与提示词留在工具及模型通信中，控制台禁用 Agent 原始消息输出。
+
+实测使用虚构双文本，不向模型提供预期条款对应或答案。最终 output-autonomous-acceptance 的 comparison.json 有4处预期差异，正常填写、同格断行和附件改号未计入差异。source_records.json 可回查每条引文。较早试跑曾混入正常填写及编号映射，明确业务输出口径后复测通过。三组真实项目尚未用新的自主入口重跑。

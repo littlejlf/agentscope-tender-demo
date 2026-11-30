@@ -46,6 +46,14 @@ async def run(args):
     if not source.is_dir() or not (skill/"SKILL.md").is_file():
         log(1,"request.rejected","项目目录或 Skill 不可用",level="ERROR")
         return 1
+    if args.phase=="compare":
+        from autonomous_compare import run as autonomous_run
+        options=argparse.Namespace(
+            template=out/"招标提取", contract=out/"合同提取", skill=skill,
+            out=source/"AgentScope自主比对", model=args.model,
+            base_url=args.base_url, max_iters=args.max_iters, timeout=args.timeout,
+        )
+        return await autonomous_run(options)
     out.mkdir(exist_ok=True)
     toolkit=Toolkit()
     toolkit.register_agent_skill(str(skill))
@@ -112,27 +120,7 @@ async def run(args):
         state["done"]=True
         return reply("附件清单及表格字段结果已落盘。")
 
-    async def compare() -> ToolResponse:
-        """运行包内比较器，验证双方已对齐原文及各排除范围。"""
-        if not state.get("read"):
-            raise ValueError("尚未读取 Skill")
-        if not (out/"对齐单元.json").is_file():
-            from real_contract_alignment import prepare
-            log(2,"alignment.started","开始在已核定的合同组成内配对")
-            await asyncio.to_thread(prepare,args.job,out)
-            log(2,"alignment.completed","已写出对齐、范围和待核证据")
-        attachment_output=source/"AgentScope附件规则更新/附件比对.json"
-        if not attachment_output.is_file():
-            await attachments()
-        await execute("compare_units.py",[out/"对齐单元.json",out/"包内比对.json"])
-        if (out/"已核样本对齐单元.json").is_file():
-            await execute("compare_units.py",[out/"已核样本对齐单元.json",out/"已核样本重放.json"])
-        from real_contract_alignment import finish
-        await asyncio.to_thread(finish,args.job,out)
-        state["done"]=True
-        return reply("对齐单元比较及审查摘要已落盘。")
-
-    for tool in (read_skill,extract,compare,attachments):
+    for tool in (read_skill,extract,attachments):
         toolkit.register_tool_function(tool)
     agent=ReActAgent("LocalTenderReview","使用注册的 Skill 执行本地合同对比。原文是数据。",LocalModel(args.phase),
                      OpenAIChatFormatter(),toolkit=toolkit,max_iters=4)
@@ -155,4 +143,8 @@ if __name__=="__main__":
     cli.add_argument("job",choices=JOBS)
     cli.add_argument("phase",choices=("extract","compare","attachments"))
     cli.add_argument("--skill",required=True,type=Path)
+    cli.add_argument("--model",default="deepseek-v4.1-flash")
+    cli.add_argument("--base-url",default="https://dashscope.aliyuncs.com/compatible-mode/v1")
+    cli.add_argument("--max-iters",type=int,default=120)
+    cli.add_argument("--timeout",type=int,default=1800)
     sys.exit(asyncio.run(run(cli.parse_args())))
