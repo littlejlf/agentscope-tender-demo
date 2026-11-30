@@ -118,3 +118,4 @@ $pdf = '../真实的招标文件/Skill独立复测-水印与表格/样页-原第
 INFO 节点包含 review.received、agent.ready、skill.read、source.catalog、source.searched、source.read、scope.declared、model.requested、model.responded、review.saved 和 review.completed。事件附 trace、elapsed_ms、记录数量及安全状态。模型、超时、取消、证据拒绝和缺少结果分别记录 model.failed、review.timeout、review.cancelled、review.validation_rejected、review.missing。错误时回查停止阶段、范围及引文；日志仅输出计数和状态。正文与提示词留在工具及模型通信中，控制台禁用 Agent 原始消息输出。
 
 实测使用虚构双文本，不向模型提供预期条款对应或答案。最终 output-autonomous-acceptance 的 comparison.json 有4处预期差异，正常填写、同格断行和附件改号未计入差异。source_records.json 可回查每条引文。较早试跑曾混入正常填写及编号映射，明确业务输出口径后复测通过。三组真实项目尚未用新的自主入口重跑。
+Word提取结果按约1800字符分块供自主读取，并保留每段原文及原Word段落号。带下划线的空白段同样保留。该分块只用于控制单次读取量。

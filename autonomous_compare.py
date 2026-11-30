@@ -33,9 +33,26 @@ def load_records(path):
     if path.suffix.lower() == ".json":
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
         if "paragraphs" in payload:
-            return [{"text": p["text"], "location": {"paragraph": p["paragraph"], "cell": p["location"]},
-                     "underlines": p["underlines"]}
-                    for p in payload["paragraphs"] if p["text"].strip()]
+            records = []
+            current = {"text": "", "location": {"paragraphs": [], "cells": []}, "underlines": []}
+            for paragraph in payload["paragraphs"]:
+                if not paragraph["text"].strip() and not paragraph["underlines"]:
+                    continue
+                number = paragraph["paragraph"]
+                for offset in range(0, len(paragraph["text"]), 1600):
+                    original = paragraph["text"][offset:offset + 1600]
+                    content = f"[Word段落{number}，段内偏移{offset}]"+chr(10)+original+chr(10)
+                    if current["text"] and len(current["text"]) + len(content) > 1800:
+                        records.append(current)
+                        current = {"text": "", "location": {"paragraphs": [], "cells": []}, "underlines": []}
+                    current["text"] += content
+                    current["location"]["paragraphs"].append(number)
+                    if paragraph["location"]:
+                        current["location"]["cells"].append({"paragraph": number, **paragraph["location"]})
+                    current["underlines"].extend({"paragraph": number, **mark} for mark in paragraph["underlines"])
+            if current["text"]:
+                records.append(current)
+            return records
         text = (path.parent / "template.md").read_text(encoding="utf-8")
         pages = re.split(r"<!-- PDF 物理页 (\d+) -->\s*\n", text)
         records = []
