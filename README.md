@@ -97,7 +97,7 @@ $pdf = '../真实的招标文件/Skill独立复测-水印与表格/样页-原第
 & $python real_contract_run.py tongzhou attachments --skill $skill
 ```
 
-若直接运行 compare，工具会先构建附件清单和字段，再完成其他组成比较。输出在原件目录的 AgentScope附件规则更新，主 comparison.json 同步引用结果。现有结果需先归档后重跑。其他附件数量不重复统计已单列的协议书。
+attachments 是历史确定性附件核查的显式入口，输出在原件目录的 AgentScope附件规则更新。compare 现已直接进入下述自主代理入口，结果写入 AgentScope自主比对。其他附件数量不重复统计已单列的协议书。
 
 新增 INFO 节点为 attachments.started、attachments.completed，附 added、missing、pending。包内事件 attachments.accepted、attachments.compared、attachments.written 通过 script.progress 串联。ERROR 仍按 script.failed 或 agent.failed 定位阶段。缺角色映射、字段覆盖不完整时保留待核，排查合同范围、表格结构及身份材料。
 
@@ -117,6 +117,12 @@ $pdf = '../真实的招标文件/Skill独立复测-水印与表格/样页-原第
 
 INFO 节点包含 review.received、agent.ready、skill.read、source.catalog、source.searched、source.read、scope.declared、model.requested、model.responded、review.saved 和 review.completed。事件附 trace、elapsed_ms、记录数量及安全状态。模型、超时、取消、证据拒绝和缺少结果分别记录 model.failed、review.timeout、review.cancelled、review.validation_rejected、review.missing。错误时回查停止阶段、范围及引文；日志仅输出计数和状态。正文与提示词留在工具及模型通信中，控制台禁用 Agent 原始消息输出。
 
-实测使用虚构双文本，不向模型提供预期条款对应或答案。最终 output-autonomous-acceptance 的 comparison.json 有4处预期差异，正常填写、同格断行和附件改号未计入差异。source_records.json 可回查每条引文。较早试跑曾混入正常填写及编号映射，明确业务输出口径后复测通过。三组真实项目尚未用新的自主入口重跑。
+实测使用虚构双文本，不向模型提供预期条款对应或答案。最终 output-autonomous-acceptance 的 comparison.json 有4处预期差异，正常填写、同格断行和附件改号未计入差异。source_records.json 可回查每条引文。较早试跑曾混入正常填写及编号映射，明确业务输出口径后复测通过。三组真实项目已生成自主首轮报告，均为 partial；首轮有未读原文及尚未核实的结论，不能当作全量验收结果。
 Word提取结果按约1800字符分块供自主读取，并保留每段原文及原Word段落号。带下划线的空白段同样保留。该分块只用于控制单次读取量。
 引文校验会一次列出多处错误，提示使用工具返回的 record 编号，原 Word 段落号仅作来源定位。对应错误日志保留安全的记录号与问题类别。
+
+每份新报告同时记录 read_records 与 unread_in_scope，分别列出实际阅读全文的记录及声明范围内尚未读到的记录。保存回包会提示未读记录，代理应继续回读并修订。partial 允许保存工作成果，不能据此宣称完整审查完成；引文校验通过仅证明引用有据，不证明模型语义判断正确。
+
+可通过 --previous-review 指定上轮 comparison.json 进行自主复核，并使用新的 --out 目录。上轮报告仅作未确认数据，代理重新检索原文并提交完整修订结果。老旧小区首轮曾将模板整句带下划线的逾期付款公式报成固定差异；已补充提交前回读标线的要求，整句公式及比例同样遵守下划线排除规则。实际追加自审读完模板43条及合同66条记录后，仍将这两项写入差异，另有附件缺项重复登记。因此本轮仅验收自主工具流程与样例，真实报告仍须审核，不能以读完原文或引文校验通过宣称语义结果准确。
+
+本机曾出现异步请求在 TLS 握手中断而同步请求成功的情况。默认仍用异步传输；可在两个比较入口加 --http-transport sync-thread，在工作线程中使用同步 HTTP 传输，仍由 AgentScope 模型封装处理工具调用，TLS证书校验开启。此方式仅支持当前非流式调用。INFO model.transport 记录所选方式；ERROR model.failed 的 cause_chain 仅列异常类型及系统错误号，供定位 TLS、连接或超时阶段，不输出上游异常原文。异步取消会停止代理等待，已在线程中开始的请求受60秒网络超时约束。

@@ -1,4 +1,4 @@
-"""在本地 AgentScope 调用 Skill，提取真实招标和合同并比对对齐单元。"""
+"""在 AgentScope 挂载 Skill，提取原件并由代理自主检索比较。"""
 import argparse
 import asyncio
 from pathlib import Path
@@ -52,6 +52,7 @@ async def run(args):
             template=out/"招标提取", contract=out/"合同提取", skill=skill,
             out=source/"AgentScope自主比对", model=args.model,
             base_url=args.base_url, max_iters=args.max_iters, timeout=args.timeout,
+            http_transport=args.http_transport,
         )
         return await autonomous_run(options)
     out.mkdir(exist_ok=True)
@@ -147,4 +148,5 @@ if __name__=="__main__":
     cli.add_argument("--base-url",default="https://dashscope.aliyuncs.com/compatible-mode/v1")
     cli.add_argument("--max-iters",type=int,default=120)
     cli.add_argument("--timeout",type=int,default=1800)
+    cli.add_argument("--http-transport",choices=("async","sync-thread"),default="async")
     sys.exit(asyncio.run(run(cli.parse_args())))
