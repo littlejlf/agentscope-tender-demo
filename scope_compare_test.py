@@ -170,6 +170,10 @@ def pdf_units(directory):
 
 
 async def run(args):
+    """保留历史入口并明确提示固定比较回归已退役。"""
+    print("[历史入口停用] 请使用autonomous_compare.py和evaluate_review.py | level=ERROR event=scope.retired", file=sys.stderr)
+    return 1
+
     """调度完整本地回归，并核对范围陷阱和固定差异。"""
     trace, started = uuid4().hex[:12], monotonic()
     def log(step, event, text, level="INFO", **fields):
@@ -237,41 +241,9 @@ async def run(args):
         return reply("两份样本提取完毕。")
 
     async def compare_pair() -> ToolResponse:
-        """对照回归方案限定模板范围，调用 Skill 比较器和验收断言。"""
-        require(state.get("extracted") and not state.get("summary"),"先完成提取，每次仅比较一次")
-        log(2,"compare.started","开始核对合同模板边界及填写范围")
-        try:
-            units,pending = (word_units if args.kind == "word" else pdf_units)(directory)
-        except ValueError as error:
-            log(2,"compare.alignment_rejected","样本范围或对齐核对失败，请检查提取产物",level="ERROR",
-                error_type=type(error).__name__)
-            raise
-        source,result = directory/"对齐单元.json",directory/"比对结果.json"
-        source.write_text(json.dumps({"units":units},ensure_ascii=False,indent=2),encoding="utf-8")
-        await execute("compare_units.py",source,result)
-        audit=json.loads(result.read_text(encoding="utf-8"))
-        expected = WORD_CHANGES if args.kind == "word" else PDF_CHANGES
-        affected={u["id"] for u in audit["units"] if u["status"] != "unchanged"}
-        require(affected == expected,"固定差异与样本预期不符")
-        trap=next(u for u in audit["units"] if u["id"] == "信息项A")
-        require(trap["status"] == "unchanged" and trap["excluded_count"] == 1,"模板外信息项 A 产生误报")
-        require(not any(OLD in (u[side] or "") for u in audit["units"] for side in ("template","contract")),
-                "采购章节同名值进入合同对齐单元")
-        # 故意越界配对同名字段，确认对照组确实能触发变更。
-        control_input, control_output = directory/"反向对照输入.json",directory/"反向对照结果.json"
-        control = pair_unit("信息项A","协议书",FIELD+OLD,trap["contract"])
-        control_input.write_text(json.dumps({"units":[control]},ensure_ascii=False),encoding="utf-8")
-        await execute("compare_units.py",control_input,control_output)
-        control_changed = json.loads(control_output.read_text(encoding="utf-8"))["changed_count"]
-        require(control_changed == 1,"故意越界的对照组未观察到预期变化")
-        summary={"format":args.kind,"unit_count":audit["unit_count"],"excluded_count":audit["excluded_count"],
-                 "changed_count":audit["changed_count"],"scope_trap_false_positives":0, "incorrect_scope_control_changes":control_changed,
-                 "confirmed_changed_units":sorted(affected),"pending":pending}
-        (directory/"验收摘要.json").write_text(json.dumps(summary,ensure_ascii=False,indent=2),encoding="utf-8")
-        state["summary"]=summary
-        log(2,"compare.validated","模板范围陷阱和固定差异均通过断言",changes=audit["changed_count"],
-            exclusions=audit["excluded_count"],pending=len(pending))
-        return reply(f"已核验固定差异 {audit['changed_count']} 项，范围陷阱误报 0 项。")
+        """旧版固定比较验收入口已停用，保留历史命令的明确诊断。"""
+        log(2,"compare.retired","旧版比较验收已停用，请使用autonomous_compare.py及离线评分",level="ERROR")
+        raise RuntimeError("旧版固定比较入口已停用")
 
     for fn in (read_skill,extract_pair,compare_pair):
         toolkit.register_tool_function(fn)

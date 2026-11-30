@@ -118,21 +118,8 @@ async def run_case(skill, kind, missing):
                     and state["outcome"] == "unchanged","模板空栏判断错误")
             unit = pair_unit("信息项A","协议书",FIELD,FIELD+NEW,
                              (len(FIELD),"",NEW,f"模板内部块 {inside} 的明确空栏"))
-        input_path, result = out/"对齐单元.json",out/"比对结果.json"
-        input_path.write_text(json.dumps({"units":[unit]},ensure_ascii=False,indent=2),encoding="utf-8")
-        process = await asyncio.create_subprocess_exec(sys.executable,str(skill/"scripts"/"compare_units.py"),
-                                                      str(input_path),str(result),stderr=subprocess.PIPE)
-        try:
-            await asyncio.wait_for(process.communicate(),30)
-        except (TimeoutError,asyncio.CancelledError):
-            if process.returncode is None:
-                process.kill()
-            await process.communicate()
-            raise
-        require(process.returncode == 0,"包内比较器执行失败")
-        audited = json.loads(result.read_text(encoding="utf-8"))["units"][0]
-        require(audited["status"] == state["outcome"],"包内比较结果与判定不同")
-        require(OLD not in result.read_text(encoding="utf-8"),"采购值混入比对")
+        log(3,"旧版固定比较验收已停用，请使用自主比对与离线评分","scope.retired","ERROR")
+        return False
     except (KeyError,ValueError,TimeoutError) as error:
         log(3,"补测未通过，请核对保存的判定和提取证据","scope.failed","ERROR",error_type=type(error).__name__)
         return False
@@ -141,6 +128,10 @@ async def run_case(skill, kind, missing):
 
 
 async def main():
+    """固定比较器验收已退役，避免旧命令继续调用模型。"""
+    print("[历史入口停用] 请使用自主比对与离线评分 | level=ERROR event=scope.retired", file=sys.stderr)
+    return
+
     skill = Path(sys.argv[1]).resolve()
     results = await asyncio.gather(*(run_case(skill,kind,missing)
                                      for kind in ("PDF","Word") for missing in (False,True)))

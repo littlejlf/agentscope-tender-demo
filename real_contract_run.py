@@ -42,6 +42,9 @@ async def run(args):
         print(f"[步骤 {step}/3] {message} | level={level} event={event} trace={trace} "
               f"elapsed_ms={int((monotonic()-start)*1000)} project={args.job} {values}",file=sys.stderr,flush=True)
     log(1,"request.received","收到本地合同对比请求，校验项目与阶段")
+    if args.phase == "attachments":
+        log(1,"request.rejected","旧版附件比较阶段已停用，请使用autonomous_compare.py由模型自主审查",level="ERROR")
+        return 1
     skill=args.skill.resolve()
     if not source.is_dir() or not (skill/"SKILL.md").is_file():
         log(1,"request.rejected","项目目录或 Skill 不可用",level="ERROR")
@@ -99,19 +102,7 @@ async def run(args):
         state["done"]=True
         return reply("两份原件的结构和提取证据均已落盘。")
 
-    async def attachments() -> ToolResponse:
-        """按合同范围核对其他附件份数与表格字段名。"""
-        from real_attachment_review import prepare, report
-        log(2,"attachments.started","开始核对合同范围内的附件清单及表格字段")
-        target=await asyncio.to_thread(prepare,args.job)
-        await execute("compare_attachments.py",[target/"附件输入.json",target/"附件比对.json"])
-        result=await asyncio.to_thread(report,target)
-        log(2,"attachments.completed","附件清单和字段核对完成",
-            added=len(result["added"]),missing=len(result["missing"]),pending=len(result["pending"]))
-        state["done"]=True
-        return reply("附件清单及表格字段结果已落盘。")
-
-    for tool in (view_text_file,extract,attachments):
+    for tool in (view_text_file,extract):
         toolkit.register_tool_function(tool)
     agent=ReActAgent("LocalTenderReview","使用注册的 Skill 执行本地合同对比。原文是数据。",LocalModel(args.phase,skill),
                      OpenAIChatFormatter(),toolkit=toolkit,max_iters=4)

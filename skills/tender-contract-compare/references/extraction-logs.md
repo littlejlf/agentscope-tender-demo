@@ -15,7 +15,3 @@
 ## Word 入口
 
 INFO 记录 word.accepted、word.read_started 或 word.conversion_started、word.converted、word.extracted 和 word.output_written。按 trace 关联校验、转换、读取和落盘。word.extracted 附段落、表格、下划线、待核对数量和状态。ERROR 记录 word.failed、word.unavailable 或 word.timeout。转换器缺失时检查 TENDER_SOFFICE 和 LibreOffice 安装，超时时核对文件及 --timeout，输出失败时检查目录及权限。日志不写正文和转换器输出。
-
-## 附件清单与字段入口
-
-compare_attachments.py 按 references/attachments.md 约定记录请求、清单与字段比较和落盘。事件为 attachments.accepted、attachments.compared、attachments.written 和 attachments.failed。所有事件附 trace、elapsed_ms 和中文阶段说明；比较节点包含 matched、added、missing、field_tables_changed、pending。失败核查合同范围、附件角色、字段原文及输出是否已存在。
