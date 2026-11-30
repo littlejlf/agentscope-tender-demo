@@ -2,6 +2,8 @@
 
 当前内置工具入口为 autonomous_compare.py，报告结构为1.0；离线评分入口为 evaluate_review.py。完整命令、人工判分约定、公式及错误案例输出见 [运行与评分](docs/运行与评分.md)。评分端不调用模型；答案只供离线验收。结构校验通过不代表语义正确。新增评分日志含接收、等待人工核定、校验通过、完成、拒绝和异常节点；字段与排查见该文档。
 
+报告交付失败现区分具体原因；代理末次回复保存到本次输出目录agent-final-N.json，并在同一上下文最多补交2次，沿用总超时。delivery.checked/retry/missing与run.json的delivery_state用于定位交付阶段，不代表审查语义验收。该文件可能含合同引文，不输出至控制台。
+
 当前真实项目 compare 入口已改为模型自主检索比较。配置 DASHSCOPE_API_KEY 后运行 real_contract_run.py 的 compare 阶段，结果写入各项目 AgentScope自主比对。模型按需读取的文本会发送至所配置的百炼端点。此前完整比对目录保留历史规则结果。
 在 Python 3.12 和 AgentScope 1.0.18 上运行。示例通过 Toolkit.register_agent_skill 注册整个目录，ReActAgent 自动注入 Skill 元数据。两个工具分别读取已注册的 SKILL.md、运行固定的包内 PDF 入口。PDF、物理页范围和输出目录由调用方指定。提取在本地进行，模型只收到 Skill 说明及状态和计数。
 

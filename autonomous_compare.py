@@ -8,7 +8,8 @@ from pathlib import Path
 import re
 import sys
 import traceback
-from review_contract import REPORT_INSTRUCTION, validate_report
+from review_contract import REPORT_INSTRUCTION
+from review_delivery import ensure_delivery, inspect_delivery
 from time import monotonic
 from uuid import uuid4
 
@@ -195,8 +196,12 @@ async def run(args):
 
     waiting = asyncio.create_task(heartbeat())
     failure = None
+    delivery_state = "not_checked"
+    async def invoke_agent(message):
+        return await agent(Msg("user", message, "user"))
     try:
-        await asyncio.wait_for(agent(Msg("user", task, "user")), args.timeout)
+        delivery_state, _ = await asyncio.wait_for(
+            ensure_delivery(invoke_agent, task, args.out, log), args.timeout)
     except TimeoutError:
         failure = "timeout"
         log(2, "代理审查超时，已有文件保留，结果尚未验收", "review.timeout", "ERROR")
@@ -224,18 +229,17 @@ async def run(args):
             "trace": trace, "model": args.model, "review_mode": "agent_builtin_tools",
             "tools": [schema["function"]["name"] for schema in toolkit.get_json_schemas()],
             "agent_execution": failure or "returned", "semantic_accuracy_verified": False,
+            "delivery_state": delivery_state,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
     if failure:
         return 1
 
     # 这里只确认文件交付；不再要求记录编号、范围登记或专用提交协议。
-    try:
-        report = json.loads((args.out / "comparison.json").read_text(encoding="utf-8-sig"))
-        if not isinstance(report, dict):
-            raise ValueError("结果须为JSON对象")
-        validate_report(report)
-    except (OSError, ValueError):
-        log(3, "代理已结束，但报告缺失、JSON不可读或结构不符合1.0约定，请检查输出文件与格式说明", "delivery.missing", "ERROR")
+    delivery_state, report = inspect_delivery(args.out / "comparison.json")
+    if delivery_state != "valid":
+        reasons = {"missing": "最终报告文件不存在", "unreadable": "报告文件无法读取",
+                   "invalid_json": "报告不是有效的UTF-8 JSON", "invalid_schema": "报告字段不符合1.0约定"}
+        log(3, "有限补交后仍未完成：" + reasons[delivery_state] + "；请查看本次目录agent-final文件及中间产物", "delivery.missing", "ERROR", delivery_state=delivery_state)
         return 1
     report_status = report.get("status")
     report_status = report_status if report_status in {"complete", "partial"} else "unspecified"
