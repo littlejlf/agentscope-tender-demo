@@ -105,24 +105,42 @@ attachments 是历史确定性附件核查的显式入口，输出在原件目�
 
 ## 代理自主检索比较入口
 
-本轮新增 autonomous_compare.py。Agent 读取 Skill，浏览或检索两份原文，再自主确认范围、字段对应和差异。real_contract_run.py 的 compare 默认转入本入口，历史规则代码和产物保留用于回查。
+`autonomous_compare.py` 挂载 tender-contract-compare Skill，直接向代理提供两份材料路径。`real_contract_run.py` 的 compare 转入同一入口。输入可为原始 PDF/Word、UTF-8 文本、Markdown 或 Skill 已生成的提取目录；需要提取原件时由代理通过内置执行工具调用 Skill 包内脚本，已有提取结果则直接读取。
 
-输入可用 UTF-8 文本、Markdown、Skill 输出的 extraction.json 或其所在目录。工具提供 source_catalog、search_text、read_records、declare_scope、submit_review。读取返回原文、位置及可用下划线证据。条款对应、空栏判断、附件映射和差异由模型决定，结果提交时回查引文、已读记录及声明范围。模型输出 partial 时保留具体缺口。
+当前只原样注册 AgentScope 1.0.18 的四个内置工具：
+
+| 内置工具 | 用途 |
+| --- | --- |
+| view_text_file | 读取 Skill、规则说明、正文和提取证据，支持按行查看。 |
+| execute_shell_command | 浏览目录、文本检索和运行本机命令。Windows 默认命令解释器为 cmd，可显式选择 PowerShell。 |
+| execute_python_code | 按需解析 JSON、检索原文或运行 Python；代码由代理自行决定。 |
+| write_text_file | 直接写出 comparison.json 等结果文件。 |
+
+六个原专用工具已删除：read_skill、source_catalog、search_text、read_records、declare_scope、submit_review。前三类读取检索需求由内置工具承担；合同范围由代理在报告中说明；结果由代理直接写文件。原来的 load_records 分块与 validate_report 提交协议也已删除，不再要求记录编号、固定读取条数、范围预登记或已读清单。没有新增同功能的专用工具替代它们。工具日志中间件只观察执行状态，不改变工具参数、内容或访问范围。
 
 ```powershell
-& $python autonomous_compare.py --template fixtures/autonomous/招标文本.txt --contract fixtures/autonomous/合同文本.txt --skill $skill --out output-autonomous
+& $python autonomous_compare.py --template fixtures/autonomous/招标文本.txt --contract fixtures/autonomous/合同文本.txt --skill $skill --out output-builtin-tools-acceptance --http-transport sync-thread
 ```
 
-模型为 deepseek-v4.1-flash，使用 DASHSCOPE_API_KEY，默认端点为百炼 OpenAI 兼容接口。此入口会将代理读取的原文发送给所配置模型。--max-iters 和 --timeout 控制任务上限，超时或代理没有成功提交报告时返回失败。
+模型为 deepseek-v4.1-flash，使用 DASHSCOPE_API_KEY，默认端点为百炼 OpenAI 兼容接口。代理使用工具读取的原文会发送给该模型。Skill 保留合同范围、下划线/语义空栏排除、附件清单及字段名比较规则，由代理自主应用。主程序只校验输入路径和结果 JSON 可读性，不对条款对应、引用、已读覆盖或模型结论做算法判定。
 
-INFO 节点包含 review.received、agent.ready、skill.read、source.catalog、source.searched、source.read、scope.declared、model.requested、model.responded、review.saved 和 review.completed。事件附 trace、elapsed_ms、记录数量及安全状态。模型、超时、取消、证据拒绝和缺少结果分别记录 model.failed、review.timeout、review.cancelled、review.validation_rejected、review.missing。错误时回查停止阶段、范围及引文；日志仅输出计数和状态。正文与提示词留在工具及模型通信中，控制台禁用 Agent 原始消息输出。
+代理直接生成 comparison.json。run.json 由主程序另行记录 trace、model、实际工具名称及代理执行状态，semantic_accuracy_verified 固定为 false，不能作为报告语义准确的证明。旧版 source_records.json 及阅读覆盖字段保留在历史产物中，新入口不再生成这些中间件专用记录。
 
-实测使用虚构双文本，不向模型提供预期条款对应或答案。最终 output-autonomous-acceptance 的 comparison.json 有4处预期差异，正常填写、同格断行和附件改号未计入差异。source_records.json 可回查每条引文。较早试跑曾混入正常填写及编号映射，明确业务输出口径后复测通过。三组真实项目已生成自主首轮报告，均为 partial；首轮有未读原文及尚未核实的结论，不能当作全量验收结果。
-Word提取结果按约1800字符分块供自主读取，并保留每段原文及原Word段落号。带下划线的空白段同样保留。该分块只用于控制单次读取量。
-引文校验会一次列出多处错误，提示使用工具返回的 record 编号，原 Word 段落号仅作来源定位。对应错误日志保留安全的记录号与问题类别。
+--max-iters 和 --timeout 保留 AgentScope 任务运行上限。--previous-review 可提供上轮报告路径，代理自行回读；原报告内容是待核数据。输出使用新目录，避免覆盖既有结果。原始输入在任务要求中为只读材料，内置工具本身沿用 AgentScope 的本机执行权限。
 
-每份新报告同时记录 read_records 与 unread_in_scope，分别列出实际阅读全文的记录及声明范围内尚未读到的记录。保存回包会提示未读记录，代理应继续回读并修订。partial 允许保存工作成果，不能据此宣称完整审查完成；引文校验通过仅证明引用有据，不证明模型语义判断正确。
+| 节点 | 级别、字段与排查 |
+| --- | --- |
+| review.received / review.rejected | INFO 接收输入；ERROR 时检查文件路径、Skill、凭据、输出目录与运行上限。 |
+| agent.ready | INFO 表示 Skill 和内置工具已就绪，附 transport；不代表合同审查已完成。 |
+| model.requested / model.responded / model.failed | INFO 记录请求和返回的工具调用数量；ERROR 保留脱敏 cause_chain、HTTP状态。未获得HTTP状态表示尚无服务端错误响应，不猜测密钥或服务故障。 |
+| tool.started / tool.completed | INFO 记录工具名称、status、exit_code、tool_elapsed_ms。中间件不输出参数和正文。 |
+| tool.failed / tool.timeout / tool.cancelled | ERROR 记录执行失败或超时，INFO 记录取消；回看代理收到的工具诊断，不把工具执行结束当作业务完成。exit_code=-1 是工具未正常结束的内部退出标记，非HTTP状态。 |
+| review.waiting / review.timeout / review.cancelled / review.failed | 每30秒低频等待；ERROR 超时或失败，INFO 取消。已有文件保留，按 trace 回查停止阶段。 |
+| model.closed / model.cleanup_failed | 记录模型连接资源清理完成或失败。 |
+| delivery.completed / delivery.missing | INFO 仅表示代理生成了可读JSON，report_status来自模型；ERROR 表示代理结束后缺少可读结果。均不代表语义准确率已验收。 |
 
-可通过 --previous-review 指定上轮 comparison.json 进行自主复核，并使用新的 --out 目录。上轮报告仅作未确认数据，代理重新检索原文并提交完整修订结果。老旧小区首轮曾将模板整句带下划线的逾期付款公式报成固定差异；已补充提交前回读标线的要求，整句公式及比例同样遵守下划线排除规则。实际追加自审读完模板43条及合同66条记录后，仍将这两项写入差异，另有附件缺项重复登记。因此本轮仅验收自主工具流程与样例，真实报告仍须审核，不能以读完原文或引文校验通过宣称语义结果准确。
+所有节点附 trace、elapsed_ms。Agent 原始消息控制台输出关闭，日志禁止输出凭据、提示词、文档全文、工具参数和完整返回。同步线程兼容方式用于本机异步 TLS 握手失败的场景，TLS证书校验保持开启，仅适用于当前非流式请求；已开始的线程请求受60秒网络超时约束。
 
-本机曾出现异步请求在 TLS 握手中断而同步请求成功的情况。默认仍用异步传输；可在两个比较入口加 --http-transport sync-thread，在工作线程中使用同步 HTTP 传输，仍由 AgentScope 模型封装处理工具调用，TLS证书校验开启。此方式仅支持当前非流式调用。INFO model.transport 记录所选方式；ERROR model.failed 的 cause_chain 仅列异常类型及系统错误号，供定位 TLS、连接或超时阶段，不输出上游异常原文。异步取消会停止代理等待，已在线程中开始的请求受60秒网络超时约束。
+历史专用工具版本的样例曾检出4处预期差异；真实项目曾出现下划线公式误报与附件重复计数。那些结果属于历史版本，不能沿用为当前内置工具入口的准确率或召回率证据。
+
+本次内置工具入口已通过实际 deepseek-v4.1-flash 联调，结果保存在 output-builtin-tools-acceptance。模型检出工期固定单位、回复期限、附件多出和附件缺少4项预期变化；正常填写、同格断行及附件改号没有进入 differences。模型另保留4项待核，status 为 partial，不能称为完整语义验收通过。已验证四个注册对象均为 SDK 原函数，中文读写、Python执行、失败/超时及日志脱敏检查通过。日志中的 safe_stack 只含文件名、行号和函数名，不含源码行、局部变量或请求正文。

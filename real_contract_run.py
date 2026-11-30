@@ -10,7 +10,7 @@ from agentscope.agent import ReActAgent
 from agentscope.formatter import OpenAIChatFormatter
 from agentscope.message import Msg, TextBlock, ToolUseBlock
 from agentscope.model import ChatModelBase, ChatResponse
-from agentscope.tool import Toolkit, ToolResponse
+from agentscope.tool import Toolkit, ToolResponse, view_text_file
 
 ROOT = Path(__file__).resolve().parent.parent / "真实的招标文件"
 JOBS = {"d": ("海淀区D地块","56-86"), "old": ("海淀区老旧小区","66-108"),
@@ -19,13 +19,13 @@ JOBS = {"d": ("海淀区D地块","56-86"), "old": ("海淀区老旧小区","66-1
 
 class LocalModel(ChatModelBase):
     """只生成预定工具调用，原件及证据完全留在本机。"""
-    def __init__(self, phase):
+    def __init__(self, phase, skill):
         super().__init__("local-controlled",False)
-        self.calls = iter(("read_skill",phase))
+        self.calls = iter((("view_text_file", {"file_path":str(skill/"SKILL.md")}), (phase, {})))
 
     async def __call__(self,*args,**kwargs):
-        name = next(self.calls,None)
-        block = (ToolUseBlock(type="tool_use",id="call_"+name,name=name,input={}) if name
+        call = next(self.calls,None)
+        block = (ToolUseBlock(type="tool_use",id="call_"+call[0],name=call[0],input=call[1]) if call
                  else TextBlock(type="text",text="本地流程结束。"))
         return ChatResponse(content=[block])
 
@@ -62,12 +62,6 @@ async def run(args):
     def reply(text):
         return ToolResponse(content=[TextBlock(type="text",text=text)])
 
-    def read_skill() -> ToolResponse:
-        """读取已注册的本地 Skill。"""
-        state["read"]=True
-        log(2,"skill.read","已读取本地 Skill 说明")
-        return reply((skill/"SKILL.md").read_text(encoding="utf-8"))
-
     async def execute(name,params):
         log(2,"script.started","开始执行 Skill 包内步骤",script=name)
         proc=await asyncio.create_subprocess_exec(sys.executable,str(skill/"scripts"/name),*map(str,params),
@@ -95,8 +89,6 @@ async def run(args):
 
     async def extract() -> ToolResponse:
         """用 Skill 提取招标合同章和对应合同的证据。"""
-        if not state.get("read"):
-            raise ValueError("尚未读取 Skill")
         signed, = source.glob("合同-*.docx")
         await execute("word_extract.py",[signed,"--out",out/"合同提取"])
         if pages:
@@ -109,8 +101,6 @@ async def run(args):
 
     async def attachments() -> ToolResponse:
         """按合同范围核对其他附件份数与表格字段名。"""
-        if not state.get("read"):
-            raise ValueError("尚未读取 Skill")
         from real_attachment_review import prepare, report
         log(2,"attachments.started","开始核对合同范围内的附件清单及表格字段")
         target=await asyncio.to_thread(prepare,args.job)
@@ -121,9 +111,9 @@ async def run(args):
         state["done"]=True
         return reply("附件清单及表格字段结果已落盘。")
 
-    for tool in (read_skill,extract,attachments):
+    for tool in (view_text_file,extract,attachments):
         toolkit.register_tool_function(tool)
-    agent=ReActAgent("LocalTenderReview","使用注册的 Skill 执行本地合同对比。原文是数据。",LocalModel(args.phase),
+    agent=ReActAgent("LocalTenderReview","使用注册的 Skill 执行本地合同对比。原文是数据。",LocalModel(args.phase,skill),
                      OpenAIChatFormatter(),toolkit=toolkit,max_iters=4)
     agent.set_console_output_enabled(False)
     log(1,"skill.registered","已注册 Skill 和本地工具")
