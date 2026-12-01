@@ -14,4 +14,6 @@
 
 ## Word 入口
 
+PDF输出现在记录source_path、source_sha256及markdown_sha256；Word输出记录source_path、source_sha256，用于宿主区分模板、合同及被修改的中间产物。摘要只写产物，不在控制台输出正文。旧产物缺少摘要时宿主不能自动认定来源，需调用方显式提供模板证据。提取事件和级别不变。
+
 INFO 记录 word.accepted、word.read_started 或 word.conversion_started、word.converted、word.extracted 和 word.output_written。按 trace 关联校验、转换、读取和落盘。word.extracted 附段落、表格、下划线、待核对数量和状态。ERROR 记录 word.failed、word.unavailable 或 word.timeout。转换器缺失时检查 TENDER_SOFFICE 和 LibreOffice 安装，超时时核对文件及 --timeout，输出失败时检查目录及权限。日志不写正文和转换器输出。

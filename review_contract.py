@@ -12,6 +12,12 @@ clause、template_location、contract_location、template_quote、contract_quote
 整份新增或删除时缺失一侧仍提供合同范围核对依据，不虚构页码。引文和说明用字符串。
 pending每条有唯一非空id及description，并尽可能保留双方位置和引文。
 没有内容的数组使用[]。不要读取或寻找测试答案。"""
+REPORT_INSTRUCTION += """已确认属于原模板下划线或空栏的值变化一律排除，即使填写为/、无、0，
+或看似改变金额、责任，也不得增加实质变化例外。合同侧是否有下划线不改变模板边界。
+字段名、单位、条件等固定部分变化仍报告；明确变化只放differences，不因业务疑问重复放pending。
+pending只记录影响差异判断的证据缺口，未填写是否合理不属本次任务；原件未附全文写coverage限制。
+定位请给PDF物理页或Word整数段落；引文须为完整原行/段落，不使用省略号或拼接概述。
+保留包内提取器的MD及extraction.json，后续程序需核对原件摘要。"""
 
 
 def validate_report(report):

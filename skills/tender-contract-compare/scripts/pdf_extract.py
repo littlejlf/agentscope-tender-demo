@@ -4,6 +4,7 @@ from argparse import ArgumentParser
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from html import escape
+from hashlib import sha256
 import json
 from math import ceil
 from pathlib import Path
@@ -688,6 +689,9 @@ def main():
         try:
             (args.out / "template.md").write_text("\n\n".join(bodies) + "\n", encoding="utf-8")
             payload = {"status": status, "page_count": len(selected),
+                       "source_sha256": sha256(args.pdf.read_bytes()).hexdigest(),
+                       "source_path": str(args.pdf.resolve()),
+                       "markdown_sha256": sha256((args.out / "template.md").read_bytes()).hexdigest(),
                        "watermark_patterns": len(confirmed), "underline_counts": dict(totals), "pages": audits}
             (args.out / "extraction.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
                                                        encoding="utf-8")

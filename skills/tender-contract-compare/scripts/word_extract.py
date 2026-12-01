@@ -164,6 +164,7 @@ def convert_doc(source, temporary, soffice, timeout):
 
 
 def main():
+    from hashlib import sha256
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("word", type=Path)
     parser.add_argument("--out", type=Path, required=True, help="新建的输出目录")
@@ -199,7 +200,8 @@ def main():
         marks = sum(len(p["underlines"]) for p in result["paragraphs"])
         review = any(m.get("requires_review") for p in result["paragraphs"] for m in p["underlines"])
         status = "partial" if result["pending"] or review else "complete"
-        result.update(format=suffix[1:], status=status)
+        result.update(format=suffix[1:], status=status, source_path=str(source),
+                      source_sha256=sha256(source.read_bytes()).hexdigest())
         log(f"已读取正文、表格和下划线候选 | paragraphs={len(result['paragraphs'])} "
             f"tables={len(result['tables'])} underlines={marks} pending={len(result['pending'])} status={status}",
             "word.extracted")

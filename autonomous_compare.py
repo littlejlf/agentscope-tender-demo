@@ -10,6 +10,7 @@ import sys
 import traceback
 from review_contract import REPORT_INSTRUCTION
 from review_delivery import ensure_delivery, inspect_delivery
+from fill_filter import discover_evidence, finalize
 from time import monotonic
 from uuid import uuid4
 
@@ -241,6 +242,31 @@ async def run(args):
                    "invalid_json": "报告不是有效的UTF-8 JSON", "invalid_schema": "报告字段不符合1.0约定"}
         log(3, "有限补交后仍未完成：" + reasons[delivery_state] + "；请查看本次目录agent-final文件及中间产物", "delivery.missing", "ERROR", delivery_state=delivery_state)
         return 1
+    try:
+        log(3, "开始核对候选差异的模板填写范围", "fill_filter.started")
+        run_path = args.out / "run.json"
+        execution = json.loads(run_path.read_text(encoding="utf-8"))
+        execution["post_filter_execution"] = "started"
+        run_path.write_text(json.dumps(execution, ensure_ascii=False, indent=2), encoding="utf-8")
+        evidence = getattr(args, "template_evidence", None) or discover_evidence(args.out, args.template)
+        stats = finalize(args.out, args.contract, evidence, getattr(args, "confirmed_blank_fields", None))
+        execution.update(post_filter_execution="completed", post_filter=stats)
+        run_path.write_text(json.dumps(execution, ensure_ascii=False, indent=2), encoding="utf-8")
+        log(3, "填写范围核对完成，原报告与过滤依据已保留", "fill_filter.completed",
+            filtered=stats["filtered_differences"], filtered_pending=stats["filtered_pending"], evidence_status=stats["evidence_status"])
+        final_state, report = inspect_delivery(args.out / "comparison.json")
+        if final_state != "valid":
+            raise ValueError("过滤后报告校验失败")
+    except Exception as error:
+        log(3, "填写过滤未完成，不能当作最终交付；请检查证据、配置和输出文件", "fill_filter.failed", "ERROR",
+            error_type=type(error).__name__, safe_stack=">".join(f"{Path(f.filename).name}:{f.lineno}:{f.name}" for f in traceback.extract_tb(error.__traceback__)))
+        # 若因磁盘等原因无法记录状态，已有安全日志仍是失败依据。
+        try:
+            execution["post_filter_execution"] = "failed"
+            run_path.write_text(json.dumps(execution, ensure_ascii=False, indent=2), encoding="utf-8")
+        except (OSError, UnboundLocalError):
+            pass
+        return 1
     report_status = report.get("status")
     report_status = report_status if report_status in {"complete", "partial"} else "unspecified"
     log(3, "代理结果文件已生成，报告结论由模型给出", "delivery.completed", report_status=report_status)
@@ -254,6 +280,8 @@ if __name__ == "__main__":
     parser.add_argument("--skill", type=Path, default=Path(__file__).resolve().parent / "skills/tender-contract-compare")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--previous-review", type=Path, help="可选的上轮报告路径，供代理自主回读")
+    parser.add_argument("--template-evidence", type=Path, help="调用方确认的模板MD或Word extraction.json；旧产物需显式指定")
+    parser.add_argument("--confirmed-blank-fields", type=Path, help="调用方独立确认的空栏及/占位字段配置，模型不生成此配置")
     parser.add_argument("--http-transport", choices=("async", "sync-thread"), default="async")
     parser.add_argument("--model", default="deepseek-v4.1-flash")
     parser.add_argument("--base-url", default="https://dashscope.aliyuncs.com/compatible-mode/v1")
