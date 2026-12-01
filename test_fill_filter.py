@@ -113,6 +113,20 @@ class FillTests(unittest.TestCase):
             final,_=filter_report(draft,evidence,contract)
             self.assertEqual(final['differences'],[])
 
+    def test_single_page_alias_and_clause_deleted_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);md=root/'template.md';contract=root/'signed.docx'
+            md.write_text('<!-- PDF 物理页 91 -->\n标准：<u>金额/日</u>',encoding='utf-8')
+            write_contract(contract,'标准：/')
+            draft=report('标准：金额/日','标准：/')
+            item=draft['differences'][0]
+            item.update(kind='clause_deleted',template_location={'pdf_pages':'p.91'})
+            final,_=filter_report(draft,md,contract)
+            self.assertEqual(final['differences'],[])
+            item['template_location']={'pdf_pages':'p.90–91'}
+            final,_=filter_report(draft,md,contract)
+            self.assertEqual(len(final['differences']),1)
+
 
 if __name__ == '__main__':
     unittest.main()

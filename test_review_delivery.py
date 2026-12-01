@@ -13,6 +13,19 @@ class Response:
 
 
 class DeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_schema_failure_snapshot_and_hint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out=Path(tmp);calls=[];events=[]
+            async def invoke(task):
+                calls.append(task)
+                value={} if len(calls)==1 else {'schema_version':'1.0','status':'partial','differences':[],
+                    'pending':[],'exclusions':[],'attachment_mapping':[],'coverage':[]}
+                (out/'comparison.json').write_text(json.dumps(value),encoding='utf-8')
+                return Response()
+            state,_=await ensure_delivery(invoke,'初始任务',out,lambda *a,**kw:events.append(kw))
+            self.assertEqual(state,'valid')
+            self.assertEqual(json.loads((out/'comparison.attempt-1.json').read_text()),{})
+            self.assertIn('报告版本必须为1.0',calls[1])
     async def test_retry_same_invoker_and_save(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)

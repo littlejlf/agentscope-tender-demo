@@ -103,9 +103,10 @@ def load_units(path):
 
 def locate(record, rows):
     """限定物理页或整数段落，并要求引文覆盖完整原行且只出现一次。"""
-    location = record.get("template_location", {})
-    key = "page" if type(location.get("page")) is int else "paragraph"
-    number = location.get(key)
+    position = source_position(record.get("template_location", {}))
+    if position is None:
+        return None
+    key, number = position
     quote = norm(record.get("template_quote", ""))
     if type(number) is not int or not quote:
         return None
@@ -124,6 +125,20 @@ def locate(record, rows):
             if not quote.startswith(text):
                 break
     return hits[0] if len(hits) == 1 else None
+
+
+def source_position(location):
+    """兼容明确的单页/单段写法；范围、多个页码或夹杂其他数字的说明不猜测。"""
+    for key in ("page", "paragraph"):
+        if type(location.get(key)) is int and location[key] > 0:
+            return key, location[key]
+    for key, field, pattern in (("page", "pdf_pages", r"(?:p\.|第)?\s*(\d+)\s*页?"),
+                                ("paragraph", "paragraphs", r"第?\s*(\d+)\s*段?")):
+        value = location.get(field)
+        match = re.fullmatch(pattern, value.strip()) if isinstance(value, str) else None
+        if match and int(match[1]) > 0:
+            return key, int(match[1])
+    return None
 
 
 def contract_text(path):
@@ -188,7 +203,7 @@ def decision(record, rows, signed_lines, blanks):
     # 空或/只使用调用方独立确认的完整字段；不把模型自述当作空栏证据。
     for field in blanks:
         location_key = "page" if "page" in field else "paragraph"
-        if field.get(location_key) != record["template_location"].get(location_key):
+        if source_position(record["template_location"]) != (location_key, field.get(location_key)):
             continue
         prefix = norm(field["field"]) + "："
         if len(found["rows"]) == 1 and source == prefix + field["placeholder"] and target.startswith(prefix):
@@ -208,7 +223,8 @@ def filter_report(report, evidence, contract, blanks=()):
     audit, removed, exclusions, used_ids = [], [], [], set()
     existing = {x.get("id") for name in ("differences", "pending", "exclusions") for x in report[name]}
     for item in report["differences"]:
-        reason, proof = decision(item, rows, signed, blanks) if item["kind"] == "fixed_change" else ("keep_non_fixed_change", None)
+        # 模型可能把值改为/标成条款删除；依据双方完整原文及固定锚点判断，不能由kind决定绕过过滤。
+        reason, proof = decision(item, rows, signed, blanks) if item["kind"] in {"fixed_change", "clause_added", "clause_deleted"} else ("keep_non_text_change", None)
         audit.append({"id": item["id"], "reason": reason, "proof": proof, "original_record": item})
         if reason.startswith("exclude_"):
             removed.append(item)
@@ -224,8 +240,8 @@ def filter_report(report, evidence, contract, blanks=()):
     result["differences"] = [d for d in report["differences"] if d["id"] not in used_ids]
     kept_pending = []
     for item in report["pending"]:
-        match = next((d for d in removed if item.get("template_location", {}).get("page", item.get("template_location", {}).get("paragraph")) ==
-                      d["template_location"].get("page", d["template_location"].get("paragraph")) and
+        match = next((d for d in removed if source_position(item.get("template_location", {})) is not None and
+                      source_position(item.get("template_location", {})) == source_position(d["template_location"]) and
                       norm(item.get("template_quote", "")) == norm(d["template_quote"]) and
                       norm(item.get("contract_quote", "")) == norm(d["contract_quote"])), None)
         if match:
