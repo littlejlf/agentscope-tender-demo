@@ -15,7 +15,7 @@ description: 从招标文件提取合同协议书、通用条款、专用条款�
 - 相同用途附件仅改编号时，在双方映射中说明编号变化，清单数量按同一份统计。不同用途附件分别按名称列出多出、缺少；当正文范围已读完整且归属已明确时，清单结论可直接给出。招标其他章节存在同名资料不改变合同模板清单的结论。
 - 附件以合同章的实际归属和附件标题确定。原件只引用通用条款或附件、没有附全文时，记录“原件未附”并保留引用。区分“原件未附”“部分可读”“无法识别”和“归属待确认”。仅在双方相应范围都已读取时判定删除或新增。
 - 对长篇招标文件，先利用目录、书签、标题或少量候选页确认合同模板的实际范围，再对这些页详细提取。无可读文字层时先恢复目录或候选章节页；范围不明时逐步扩展并记录缺口，避免默认对全卷进行昂贵的矢量字形恢复。不得把尚未读取的部分当作无差异。
-- 保留原文、条款编号、列表层级、表格单元格和真实下划线。用实际页码、章节、段落或表格行列定位。对 PDF，核实物理页后优先运行随包的 [pdf_extract.py](scripts/pdf_extract.py)，回读其 template.md 和 extraction.json。无可读正文文字层的矢量页由同一入口尝试恢复正文和下划线，查阅输出的待核对项。Word 使用随包的 [word_extract.py](scripts/word_extract.py) 提取正文、表格和下划线证据。DOCX 直接读取；旧版 DOC 优先通过本机 LibreOffice 转换，Windows 无 LibreOffice 时可用已安装的 Microsoft Word。转换在独立临时目录完成，原件只读；输出保留 source-converted.docx 与原 DOC 的摘要关联。禁止转换失败后偷偷改读同名或相邻 DOCX。PDF 和 Word 的读取、网格与下划线识别见[来源定位](references/source-layout.md)。
+- 保留原文、条款编号、列表层级、表格单元格和真实下划线。用实际页码、章节、段落或表格行列定位。对 PDF，核实物理页后优先运行随包的 [pdf_extract.py](scripts/pdf_extract.py)，回读其 template.md 和 extraction.json。无可读正文文字层的矢量页由同一入口尝试恢复正文和下划线，查阅输出的待核对项。Word 使用随包的 [word_extract.py](scripts/word_extract.py) 直接读取 DOCX 的正文、表格和下划线证据。旧版 DOC 必须由宿主程序先转换并核验为 DOCX，再把已验证的 DOCX 目录交给 Skill；Skill 不启动转换器，也不读取同名或相邻 DOCX 替代原件。PDF 和 Word 的读取、网格与下划线识别见[来源定位](references/source-layout.md)。
 
 ## 2. 确定排除范围
 

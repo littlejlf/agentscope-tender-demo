@@ -2,13 +2,9 @@
 
 import argparse
 import json
-import os
 from pathlib import Path
 import re
-import shutil
-import subprocess
 import sys
-from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import uuid4
 from xml.etree import ElementTree as ET
@@ -265,6 +261,8 @@ def read_word(path):
                 walk(child, location)
 
     walk(body)
+    if not paragraphs:
+        pending.append({"reason": "未读取到正文段落"})
     return {"paragraphs": paragraphs, "tables": tables, "pending": pending}
 
 
@@ -285,62 +283,10 @@ def conversion_signature(path):
     return sha256(json.dumps(content, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def convert_doc(source, temporary, soffice, timeout, converter="auto"):
-    """在独立临时目录转换DOC；优先LibreOffice，Windows无LO时可用隐藏Word实例。"""
-    executable = soffice or os.environ.get("TENDER_SOFFICE") or shutil.which("soffice")
-    if not executable and sys.platform == "win32":
-        for root in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
-            if root:
-                candidate = Path(root) / "LibreOffice/program/soffice.com"
-                if candidate.is_file():
-                    executable = str(candidate)
-                    break
-    target = temporary / (source.stem + ".docx")
-    if target.exists() or target.resolve() == source.resolve():
-        raise ValueError("转换目标必须是新的临时文件")
-    if executable and converter != "word-com":
-        profile = (temporary / "profile").as_uri()
-        result = subprocess.run([executable, f"-env:UserInstallation={profile}", "--headless",
-                             "--convert-to", "docx:Office Open XML Text", "--outdir",
-                             str(temporary), str(source)], capture_output=True, timeout=timeout)
-        backend = "libreoffice"
-    elif converter != "libreoffice" and sys.platform == "win32":
-        shell = shutil.which("pwsh") or shutil.which("powershell")
-        if not shell:
-            raise FileNotFoundError("无可用DOC转换器：需要LibreOffice或Windows Word与PowerShell")
-        helper = Path(__file__).with_name("word_convert.ps1")
-        owner = temporary / "word-owner.json"
-        options = {"capture_output": True, "creationflags": subprocess.CREATE_NO_WINDOW}
-        arguments = [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(helper)]
-        try:
-            result = subprocess.run([*arguments, "-Source", str(source), "-Destination", str(target), "-OwnerFile", str(owner),
-                                     "-LockTimeoutSeconds", str(min(86400, timeout))],
-                                    timeout=timeout, **options)
-        finally:
-            if owner.exists():
-                cleanup = subprocess.run([*arguments, "-OwnerFile", str(owner), "-Cleanup"], timeout=20, **options)
-                if cleanup.returncode:
-                    raise ValueError("本轮Word实例清理失败，请按进程所有者记录排查")
-        backend = "word-com"
-    else:
-        raise FileNotFoundError("未找到LibreOffice；Windows可另选已安装的Microsoft Word")
-    if result.returncode or not target.is_file():
-        # 仅透传辅助进程固定格式诊断，COM异常全文可能包含原文或敏感路径。
-        safe = re.search(rb"word_com_failed stage=([a-z]+) hresult=(-?\d+) type=([A-Za-z]+) line=(\d+)", result.stderr or b"")
-        if safe:
-            raise ValueError("Word转换失败，请检查本机Word状态 | " + safe.group().decode("ascii"))
-        raise ValueError("转换器未生成有效DOCX，请核对文件及转换器安装")
-    (temporary / "converter.txt").write_text(backend, encoding="utf-8")
-    return target
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("word", type=Path)
     parser.add_argument("--out", type=Path, required=True, help="新建的输出目录")
-    parser.add_argument("--soffice", help="LibreOffice 可执行文件路径")
-    parser.add_argument("--converter", choices=("auto", "libreoffice", "word-com"), default="auto")
-    parser.add_argument("--timeout", type=int, default=90, help="旧版 DOC 转换超时秒数")
     args = parser.parse_args()
     trace = uuid4().hex[:12]
     start = monotonic()
@@ -354,48 +300,24 @@ def main():
     try:
         source = args.word.resolve()
         suffix = source.suffix.lower()
-        if suffix not in {".doc", ".docx"} or not source.is_file() or args.out.exists() or args.timeout <= 0:
-            raise ValueError("请核对输入文件、格式、超时及输出目录")
+        if suffix != ".docx":
+            log("Skill只读取DOCX，旧版DOC须先由宿主转换为DOCX", "word.failed", "ERROR")
+            return 1
+        if not source.is_file() or args.out.exists():
+            log("请核对DOCX输入文件和新输出目录", "word.failed", "ERROR")
+            return 1
         step = 2
         source_hash = sha256(source.read_bytes()).hexdigest()
-        converted_bytes = None
-        conversion = None
-        if suffix == ".doc":
-            with TemporaryDirectory(prefix="tender-word-") as tmp:
-                log("开始在独立临时目录转换DOC，原件只读", "word.conversion_started")
-                converted = convert_doc(source, Path(tmp), args.soffice, args.timeout, args.converter)
-                log("已生成临时 DOCX，开始读取结构", "word.converted")
-                result = read_word(converted)
-                converted_bytes = converted.read_bytes()
-                conversion = {"backend": (Path(tmp)/"converter.txt").read_text(encoding="utf-8"),
-                              "source_sha256": source_hash, "converted_file": "source-converted.docx",
-                              "converted_sha256": sha256(converted_bytes).hexdigest(),
-                              "content_signature": conversion_signature(converted)}
-                adjacent = source.with_suffix(".docx")
-                if adjacent.exists():
-                    try:
-                        equal = conversion_signature(adjacent) == conversion["content_signature"]
-                    except (BadZipFile, ET.ParseError, KeyError, ValueError, OSError):
-                        # 同目录副本损坏不能阻断有效DOC原件的本轮转换。
-                        equal = False
-                    conversion["adjacent_docx"] = {"sha256": sha256(adjacent.read_bytes()).hexdigest(), "verified_equal": equal, "reused": False}
-                    log("同目录DOCX一致性核对通过，仍使用本轮转换结果" if equal else "同目录DOCX内容不一致，拒绝复用；继续读取真实DOC的本轮转换结果",
-                        "word.adjacent_verified" if equal else "word.adjacent_rejected", "INFO" if equal else "WARN")
-                log("DOC原件与本轮转换结果已建立摘要关联", "word.conversion_verified")
-        else:
-            log("开始直接读取 OOXML", "word.read_started")
-            result = read_word(source)
-        if not result["paragraphs"]:
-            result["pending"].append({"reason": "未读取到正文段落"})
+        log("开始直接读取 OOXML", "word.read_started")
+        result = read_word(source)
         marks = sum(len(p["underlines"]) for p in result["paragraphs"])
         review = any(m.get("requires_review") for p in result["paragraphs"] for m in p["underlines"])
         status = "partial" if result["pending"] or review else "complete"
         result.update(format=suffix[1:], status=status, source_path=str(source),
                       source_sha256=source_hash)
         if sha256(source.read_bytes()).hexdigest() != source_hash:
-            raise ValueError("原件在读取期间发生变化，拒绝保存证据")
-        if conversion:
-            result["conversion"] = conversion
+            log("原件在读取期间发生变化，拒绝保存证据", "word.failed", "ERROR")
+            return 1
         log(f"已读取正文、表格和下划线候选 | paragraphs={len(result['paragraphs'])} "
             f"tables={len(result['tables'])} underlines={marks} pending={len(result['pending'])} status={status}",
             "word.extracted")
@@ -404,21 +326,14 @@ def main():
             f"unresolved={sum(n['status']=='unresolved' for n in numbered)}", "word.numbering_checked")
         step = 3
         args.out.mkdir(parents=True, exist_ok=False)
-        if converted_bytes is not None:
-            (args.out/"source-converted.docx").write_bytes(converted_bytes)
         (args.out / "extraction.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         log("已写出 Word 提取证据", "word.output_written")
-    except subprocess.TimeoutExpired:
-        log("DOC转换超时，已尝试清理本轮实例；请检查转换器与文件", "word.timeout", "ERROR")
-        return 1
     except FileNotFoundError as error:
         message = str(error) if not error.filename else "无法启动转换器或读写文件，请核对路径"
         log(message, "word.unavailable", "ERROR")
         return 1
     except (BadZipFile, ET.ParseError, KeyError, ValueError, OSError) as error:
-        message = (str(error) if type(error) is ValueError and not str(error).startswith("invalid literal")
-                   else "Word 读取或写出失败，请核对文件完整性与目录权限")
-        log(message, "word.failed", "ERROR")
+        log(f"Word 读取或写出失败，请核对文件完整性与目录权限 | error_type={type(error).__name__}", "word.failed", "ERROR")
         return 1
     return 0
 

@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 from pathlib import Path
+from subprocess import TimeoutExpired
 import sys
 from time import monotonic
 from uuid import uuid4
@@ -59,6 +60,18 @@ async def run(args):
         )
         return await autonomous_run(options)
     out.mkdir(exist_ok=True)
+    if pages is None:
+        from word_source import prepare_doc
+
+        log(1, "doc.prepare_started", "宿主开始转换并核验DOC招标原件")
+        try:
+            tender, = source.glob("*.doc")
+            await asyncio.to_thread(prepare_doc, tender, out/"招标提取", skill)
+        except (OSError, ValueError, TimeoutExpired) as error:
+            log(1, "doc.prepare_failed", "DOC准备未完成，请核对原件及招标提取.console.log",
+                level="ERROR", error_type=type(error).__name__)
+            return 1
+        log(1, "doc.prepare_completed", "DOC转换与来源核验已完成")
     toolkit=Toolkit()
     toolkit.register_agent_skill(str(skill))
 
@@ -97,8 +110,6 @@ async def run(args):
         if pages:
             tender, = source.glob("*.pdf")
             await execute("pdf_extract.py",[tender,"--pages",pages,"--out",out/"招标提取"])
-        else:
-            await execute("word_extract.py",[out/"招标转档.docx","--out",out/"招标提取"])
         state["done"]=True
         return reply("两份原件的结构和提取证据均已落盘。")
 

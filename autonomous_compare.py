@@ -201,7 +201,7 @@ async def run(args):
     try:
         for role, source in (("template", args.template), ("contract", args.contract)):
             if source.is_file() and source.suffix.lower() == ".doc":
-                log(1, "开始验证DOC原件转换，原文件保持只读", "doc.prepare_started", role=role)
+                log(1, "宿主开始转换并核验DOC原件，原文件保持只读", "doc.prepare_started", role=role)
                 folder = args.out / ("prepared-" + role + "-doc")
                 budget = args.timeout - (monotonic() - start)
                 if budget < 1:
@@ -211,7 +211,7 @@ async def run(args):
                 while not preparation.done():
                     await asyncio.wait({preparation}, timeout=30)
                     if not preparation.done():
-                        log(1, "仍在等待DOC转换及来源核验，详情写入本轮转换日志", "doc.prepare_waiting", role=role)
+                        log(1, "仍在等待宿主转换及来源核验，详情写入本轮转换日志", "doc.prepare_waiting", role=role)
                 await preparation
                 prepared[role] = folder
                 log(1, "DOC本轮转换与原件来源核验通过", "doc.prepare_completed", role=role)
@@ -303,20 +303,23 @@ async def run(args):
     inputs = {
         "招标文件或合同模板": str(prepared.get("template", args.template).resolve()),
         "合同": str(prepared.get("contract", args.contract).resolve()),
-        "招标原件": str(args.template.resolve()),
-        "合同原件": str(args.contract.resolve()),
         "Skill": str((args.skill / "SKILL.md").resolve()),
         "输出目录": str(args.out.resolve()),
         "结果文件": str((args.out / "comparison.json").resolve()),
         "Python解释器": sys.executable,
         "命令环境": "Windows命令默认使用cmd；可自行选择Python或显式调用PowerShell。" if os.name == "nt" else "本机Shell",
     }
+    for role, label, source in (("template", "招标", args.template), ("contract", "合同", args.contract)):
+        if role in prepared:
+            inputs[label + "已验证DOCX"] = str((prepared[role] / "source-converted.docx").resolve())
+        else:
+            inputs[label + "原件"] = str(source.resolve())
     if previous:
         inputs["上轮待复核报告"] = str(previous.resolve())
     task = ("请自主审查以下路径中的两份材料，依据Skill完成比较并保存结果。"
             "若输入是提取目录，template.md是正文，extraction.json是表格和下划线等来源证据。"
-            "DOC准备目录中的extraction.json及source-converted.docx已经本轮原件来源核验；以这些证据读取。"
-            "不得仅凭同名文件替用原件目录中的DOCX；原DOC转换失败时不得把DOCX实验称为DOC读取成功。"
+            "旧版DOC已由宿主在调用你前处理。已验证DOCX供回读，准备目录中的extraction.json用于结构化阅读，保留其来源链。"
+            "审查阶段直接使用宿主产物，不启动旧版文档转换。"
             "若输入是原件，可按Skill通过内置执行工具运行包内提取脚本。"
             + json.dumps(inputs, ensure_ascii=False))
 

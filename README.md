@@ -12,7 +12,7 @@ Word提取现恢复自动编号并保留raw_text/numbering来源；合同引文�
 
 最终报告现增加局部填写过滤（fill_filter.py），保留原报告和过滤依据，不新增模型Agent或全文对齐工具。自动发现需提取器原件与MD摘要一致；无证据则保留候选。按用户口径，命名字段整值“无”或“/”等同下划线；程序对唯一定位的可读单行/段字段做局部过滤，普通空字段仍需独立确认。新增semantic_placeholders统计，原文只写证据文件。用法、边界、日志及离线验证见[填写过滤](docs/填写过滤.md)。
 
-相同来源、范围与内容的提取副本现合并选用，冲突副本仍不擅选。DOC输入在模型启动前转换并保存原件来源链，最终过滤重新验证该链；禁止使用同名DOCX默默替代。LibreOffice优先，Windows可使用本机Word备用。实现、日志与真实文件验证见[产物去重与DOC校验](docs/产物去重与DOC校验.md)。
+相同来源、范围与内容的提取副本现合并选用，冲突副本仍不擅选。DOC输入由项目根目录的`doc_conversion.py`在模型启动前转换并保存原件来源链，Skill内的`word_extract.py`只读取已验证DOCX；禁止使用同名DOCX默默替代。LibreOffice优先，Windows可使用本机Word备用。实现、日志与真实文件验证见[产物去重与DOC校验](docs/产物去重与DOC校验.md)。
 
 过滤兼容明确单页/单段位置，不按模型的条款增删标签跳过实际文本核对。交付事件delivery.checked新增固定格式诊断validation_hint，失败现场保存在comparison.attempt-N.json；格式诊断不含正文，模型补交能收到具体原因。实跑与离线重放结果分开记录，详见运行与评分、填写过滤文档。
 
@@ -98,7 +98,7 @@ $pdf = '../真实的招标文件/Skill独立复测-水印与表格/样页-原第
 & $python real_contract_run.py old compare --skill $skill
 ```
 
-项目标识 d 为海淀 D 地块，old 为海淀老旧小区，tongzhou 为永乐路。永乐路旧版 DOC 先在本机 Word 中只读转换为 DOCX，输出置于 AgentScope完整比对/招标转档.docx。该环境未安装 LibreOffice，此次转档使用 Word COM。已有输出时先按项目归档原结果，再重跑对应阶段。
+项目标识 d 为海淀 D 地块，old 为海淀老旧小区，tongzhou 为永乐路。永乐路提取阶段在启动 Agent 前由宿主只读转换旧版 DOC，DOCX 与来源证据保存在 `AgentScope完整比对/招标提取/`。已有输出时先按项目归档原结果，再重跑对应阶段。
 
 历史本地对齐器按四组成及附件角色隔离原文，旧产物保留用于回查。填写值需要模板证据及可定位的合同边界。无法配对、矢量字形或排除有疑点时进入 comparison.json 的待核清单。通用条款未附或引用时记录材料状态。审查摘要和包内比对结果均落在项目的 AgentScope完整比对 子目录。
 

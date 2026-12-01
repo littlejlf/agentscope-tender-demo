@@ -100,10 +100,13 @@ class WordSourceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); source = root / "signed.doc"; source.write_bytes(b"DOC")
             write_contract(source.with_suffix(".docx"), "不要偷偷读取此副本")
-            with patch("word_source.subprocess.run", return_value=SimpleNamespace(returncode=1)):
-                with self.assertRaisesRegex(ValueError, "禁止替用"):
+            with patch("word_source.convert_doc", side_effect=ValueError("private-converter-diagnostic")):
+                with self.assertRaises(ValueError):
                     prepare_doc(source, root / "prepared")
             self.assertFalse((root / "prepared").exists())
+            console = (root / "prepared.console.log").read_text(encoding="utf-8")
+            self.assertIn("doc.host_failed", console)
+            self.assertNotIn("private-converter-diagnostic", console)
 
     def test_doc_preparation_failure_stops_before_model(self):
         import autonomous_compare
@@ -132,29 +135,39 @@ class WordSourceTests(unittest.TestCase):
             self.assertNotIn("sensitive-argument", console.getvalue())
 
     def test_adjacent_mismatch_and_corrupt_copy_are_not_reused(self):
-        parser = reader()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); source = root / "signed.doc"; source.write_bytes(b"DOC")
             adjacent = source.with_suffix(".docx")
-            def convert(_source, temporary, *_args):
+            def convert(_source, temporary, *, timeout):
                 target = temporary / "signed.docx"; write_contract(target, "本轮原件内容")
-                (temporary / "converter.txt").write_text("test-double", encoding="utf-8")
-                return target
+                return target, "test-double"
             for index, corrupt in enumerate((False, True)):
                 if corrupt: adjacent.write_bytes(b"not a zip")
                 else: write_contract(adjacent, "错误的同名副本")
-                original = adjacent.read_bytes(); console = io.StringIO()
-                with patch.object(parser, "convert_doc", side_effect=convert), \
-                     patch("sys.argv", ["word_extract", str(source), "--out", str(root / f"out-{index}")]), \
-                     contextlib.redirect_stderr(console):
-                    self.assertEqual(parser.main(), 0)
-                data = json.loads((root / f"out-{index}/extraction.json").read_text(encoding="utf-8"))
+                original = adjacent.read_bytes()
+                with patch("word_source.convert_doc", side_effect=convert):
+                    path = prepare_doc(source, root / f"out-{index}")
+                _, data = verify_conversion(source, path)
+                console = (root / f"out-{index}.console.log").read_text(encoding="utf-8")
                 self.assertEqual(data["paragraphs"][0]["text"], "本轮原件内容")
                 self.assertFalse(data["conversion"]["adjacent_docx"]["verified_equal"])
                 self.assertFalse(data["conversion"]["adjacent_docx"]["reused"])
                 self.assertEqual(adjacent.read_bytes(), original)
-                self.assertIn("word.adjacent_rejected", console.getvalue())
-                self.assertNotIn("错误的同名副本", console.getvalue())
+                self.assertIn("doc.host_adjacent_rejected", console)
+                self.assertIn("word.read_started", console)
+                self.assertIn("doc.host_verified", console)
+                self.assertNotIn("错误的同名副本", console)
+
+    def test_skill_rejects_legacy_doc_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "template.doc"
+            source.write_bytes(b"DOC")
+            out = Path(tmp) / "out"
+            console = io.StringIO()
+            with patch("sys.argv", ["word_extract", str(source), "--out", str(out)]), contextlib.redirect_stderr(console):
+                self.assertEqual(reader().main(), 1)
+            self.assertFalse(out.exists())
+            self.assertIn("旧版DOC须先由宿主转换", console.getvalue())
 
 
 if __name__ == "__main__":

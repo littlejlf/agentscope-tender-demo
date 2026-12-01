@@ -24,8 +24,8 @@ INFO word.numbering_checked记录restored与unresolved段落数，附trace、阶
 
 PDF输出现在记录source_path、source_sha256及markdown_sha256；Word输出记录source_path、source_sha256，用于宿主区分模板、合同及被修改的中间产物。摘要只写产物，不在控制台输出正文。旧产物缺少摘要时宿主不能自动认定来源，需调用方显式提供模板证据。提取事件和级别不变。
 
-INFO 记录 word.accepted、word.read_started 或 word.conversion_started、word.converted、word.extracted 和 word.output_written。按 trace 关联校验、转换、读取和落盘。word.extracted 附段落、表格、下划线、待核对数量和状态。ERROR 记录 word.failed、word.unavailable 或 word.timeout。转换器缺失时检查 TENDER_SOFFICE 和 LibreOffice 安装，超时时核对文件及 --timeout，输出失败时检查目录及权限。日志不写正文和转换器输出。
+INFO 记录 `word.accepted`、`word.read_started`、`word.extracted` 和 `word.output_written`。按 trace 关联校验、读取和落盘。`word.extracted` 附段落、表格、下划线、待核对数量和状态。`word.failed` 或 `word.unavailable` 时检查 DOCX 完整性、新输出目录和权限。日志只保留状态与统计。
 
-DOC转换另记录 INFO word.conversion_verified：表示已建立原件与本轮转换结果的摘要关联，不代表全文验收。INFO word.adjacent_verified 或 WARN word.adjacent_rejected：表示同名DOCX结构内容核对通过或拒绝，均继续使用本轮转换结果。不存在同名副本时不产生该事件。Word辅助程序只向父进程返回固定stage（validate/lock/create/owner/configure/open/save）、HRESULT、异常类型及脚本行号，不透传COM异常全文；word.failed可包含这些安全字段。按stage检查目标占用、转换锁、Word安装、独立进程判定及读写状态。word.timeout说明超时并尝试清理本轮实例，不等于提取完成。未找到LibreOffice时auto可使用本机Word；两者都不可用才停止。
+旧版 DOC 转换由宿主负责，AgentScope 记录 `doc.host_conversion_started`、`doc.host_conversion_completed`、`doc.host_adjacent_verified`、`doc.host_adjacent_rejected`、`doc.host_verified`、`doc.host_timeout` 和 `doc.host_failed`。转换的固定诊断、后端和耗时写入宿主转换日志。Skill 中的 `word_extract.py` 只记录 DOCX 读取事件，拒绝 DOC 输入。
 
 排版等价与识别误差忽略由比对Agent按comparison.md判断，不改变以上提取事件及级别，也不清空提取器的pending或doubtful_glyphs。轮廓识别且形近的具体字符、来源和依据保存于报告exclusions；满足该来源与形近条件但仍无法判定的疑点写coverage。普通文本或仅有页级待核标记不能套用。不能把提取成功或报告交付日志解读为这些字符已核无误。控制台仍只记录阶段、状态和统计，不输出字形原文；排查时回查原提取证据与报告位置。

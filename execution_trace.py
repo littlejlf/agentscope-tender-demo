@@ -7,14 +7,14 @@ import re
 
 
 _STAGE = ContextVar('review_stage', default='review')
-_SCRIPT = re.compile(r'(?<![\w.\-])(?:pdf_extract\.py|word_extract\.py|review_materials\.py|word_convert\.ps1)(?![\w.\-])', re.I)
+_SCRIPT = re.compile(r'(?<![\w.\-])(?:pdf_extract\.py|word_extract\.py|review_materials\.py)(?![\w.\-])', re.I)
 _FILE_LABELS = {'SKILL.md', '全文.md', '目录.md', '目录.json', '协议书重点.md',
                 'template.md', 'extraction.json', 'comparison.json', 'materials-state.json', 'reverse_checks.json'}
 _CHILD_EVENTS = {
     'pdf.accepted', 'pdf.validated', 'pdf.vector_started', 'pdf.vector_index_progress', 'pdf.vector_indexed',
     'pdf.vector_page_progress', 'pdf.vector_unavailable', 'pdf.extracted', 'pdf.cancelled', 'output.written',
-    'word.accepted', 'word.read_started', 'word.conversion_started', 'word.converted', 'word.conversion_verified',
-    'word.extracted', 'word.output_written', 'word.failed', 'word.unavailable', 'word.timeout',
+    'word.accepted', 'word.read_started', 'word.extracted', 'word.numbering_checked',
+    'word.output_written', 'word.failed', 'word.unavailable',
     'materials.received', 'materials.scope_adjusted', 'materials.written', 'materials.searched', 'materials.failed',
 }
 _CHILD_LINE = re.compile(r'(?m)(?:^|(?<=<stdout>)|(?<=<stderr>))\[步骤 [0-9]+/[0-9]+\] [^\r\n]*? '

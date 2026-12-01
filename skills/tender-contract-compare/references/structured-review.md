@@ -4,7 +4,7 @@
 
 ## 1. 单侧候选目录
 
-先用现有pdf_extract.py或word_extract.py提取，保留原件摘要与全部原始产物。然后分别运行：
+先用现有 `pdf_extract.py` 或 Word DOCX 读取入口提取，保留原件摘要与全部原始产物。旧版 DOC 先由宿主转换和核验，转换后的 DOCX 目录再交给 Skill。然后分别运行：
 
 ```text
 python <Skill>/scripts/review_materials.py --extraction <单侧提取目录> --out <新候选目录>
