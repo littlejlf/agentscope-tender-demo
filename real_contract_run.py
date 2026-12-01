@@ -127,7 +127,7 @@ if __name__=="__main__":
     cli.add_argument("--skill",type=Path,default=Path(__file__).resolve().parent / "skills/tender-contract-compare")
     cli.add_argument("--model",default="deepseek-v4.1-flash")
     cli.add_argument("--base-url",default="https://dashscope.aliyuncs.com/compatible-mode/v1")
-    cli.add_argument("--max-iters",type=int,default=120)
+    cli.add_argument("--max-iters",type=int,default=600)
     cli.add_argument("--timeout",type=int,default=1800)
     cli.add_argument("--http-transport",choices=("async","sync-thread"),default="async")
     sys.exit(asyncio.run(run(cli.parse_args())))

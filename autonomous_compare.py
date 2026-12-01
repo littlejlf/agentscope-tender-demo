@@ -301,6 +301,6 @@ if __name__ == "__main__":
     parser.add_argument("--http-transport", choices=("async", "sync-thread"), default="async")
     parser.add_argument("--model", default="deepseek-v4.1-flash")
     parser.add_argument("--base-url", default="https://dashscope.aliyuncs.com/compatible-mode/v1")
-    parser.add_argument("--max-iters", type=int, default=40)
+    parser.add_argument("--max-iters", type=int, default=600)
     parser.add_argument("--timeout", type=int, default=900)
     sys.exit(asyncio.run(run(parser.parse_args())))
