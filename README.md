@@ -1,5 +1,7 @@
 # AgentScope 招标合同 Skill 示例
 
+新增分阶段入口[structured_compare.py](structured_compare.py)：双方独立MD目录→协议书/通用/专用/逐份附件审查→新增删除反向检索→范围绑定过滤。PDF保留原物理页注解并提供全文MD行号；Word保留真实段落/单元格。仍使用四个内置工具，不添加条款配对算法。旧入口须传--structured-review才启用，原命令不会自动切换。命令、阶段日志、全流程600轮预算与测试边界见[结构化审查](docs/结构化审查.md)。
+
 Word提取现恢复自动编号并保留raw_text/numbering来源；合同引文回读使用同一读取器。新增word.numbering_checked统计恢复及未解决段落数，遇未知编号回查extraction.json及页面。不影响正文及归属的纯编号调整由Agent忽略，引用目标和正文数值变化仍核对。须新建目录重提取，旧报告和旧评估不自动改写；支持范围见Skill的references/source-layout.md。
 
 当前单组及批量入口通过credentials.py读取密钥：环境变量优先，否则读取本机local_credentials.py中的DASHSCOPE_API_KEY字符串常量。本机配置已按用户要求填入，且由.gitignore排除；不需要在PowerShell重复输入。读取器只解析常量，不执行配置代码，不输出凭据。迁移时本地配置需单独提供，不在Git仓库内。

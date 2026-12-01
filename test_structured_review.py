@@ -1,0 +1,213 @@
+"""结构化材料与阶段协议测试；假模型仅验证编排，不能声称语义联调成功。"""
+import asyncio
+import contextlib
+import io
+from copy import deepcopy
+from hashlib import sha256
+import json
+from pathlib import Path
+import tempfile
+import subprocess
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from structured_workflow import material_reader,review,validate_packages
+from fill_filter import discover_evidence,filter_report
+from test_fill_filter import report,write_contract
+
+SKILL=Path(__file__).resolve().parent/'skills/tender-contract-compare'
+
+
+def pdf_fixture(root,name='extract',pages=None):
+    folder=root/name;folder.mkdir()
+    source=root/(name+'.pdf');source.write_bytes(b'fixture original '+name.encode())
+    pages=pages or [(1,'采购说明\n信息项A：采购登记中心'),(2,'附件一：合同协议书\n群体工程应附一览表。\n详细承包范围见第五章。'),(3,'通用合同条款\n固定约定。'),(4,'专用合同条款\n付款清单（8）发包人在收到进度款付款单后，\n按照发包人确认的当期应当支付工程进度款。'),(5,'附件二：材料表\n<table><tr><td>交货<br>方式</td><td>数量</td></tr><tr><td></td><td></td></tr></table>')]
+    md=folder/'template.md';md.write_text('\n'.join(f'<!-- PDF 物理页 {n} -->\n{text}' for n,text in pages),encoding='utf-8')
+    (folder/'extraction.json').write_text(json.dumps({'source_path':str(source),'source_sha256':sha256(source.read_bytes()).hexdigest(),'markdown_sha256':sha256(md.read_bytes()).hexdigest(),'pages':[{'page':n,'source':'text','underlines':[]} for n,_ in pages]}),encoding='utf-8')
+    return source,folder
+
+
+def scope_for(module,extract):
+    _,blocks=module.blocks_from(extract)
+    nodes=[]
+    for page,component in [(2,'协议书'),(3,'通用条款'),(4,'专用条款'),(5,'附件')]:
+        selected=[b for b in blocks if b['page']==page]
+        nodes.append({'id':'part'+str(page),'title':selected[0]['text'],'component':component,'status':'正文已提取','start':selected[0]['id'],'end':selected[-1]['id'],'expected_pages':[page]})
+    return {'confirmed':True,'nodes':nodes,'unavailable':[]}
+
+
+def write_json(path,data):path.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+
+
+class MaterialTests(unittest.TestCase):
+    def test_search_cli_saves_receipt_without_query_in_logs(self):
+        module=material_reader(SKILL)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);_,extract=pdf_fixture(root);scope=root/'scope.json';write_json(scope,scope_for(module,extract))
+            module.build(extract,root/'package',scope)
+            query='群体工程应附一览表'
+            command=[sys.executable,'-X','utf8',str(SKILL/'scripts/review_materials.py'),'--package',str(root/'package'),'--component','协议书','--search',query,'--result',str(root/'receipt.json')]
+            result=subprocess.run(command,capture_output=True,text=True,encoding='utf-8')
+            self.assertEqual(result.returncode,0,result.stderr);self.assertIn('materials.searched',result.stderr)
+            self.assertNotIn(query,result.stdout+result.stderr)
+            self.assertTrue(json.loads((root/'receipt.json').read_text(encoding='utf-8'))['hits'])
+            rejected=subprocess.run(command,capture_output=True,text=True,encoding='utf-8')
+            self.assertEqual(rejected.returncode,1);self.assertIn('materials.failed',rejected.stderr);self.assertNotIn(query,rejected.stderr)
+
+    def test_md_page_lines_short_sentences_and_scoped_reverse_search(self):
+        module=material_reader(SKILL)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);_,extract=pdf_fixture(root)
+            scope=root/'scope.json';write_json(scope,scope_for(module,extract))
+            index=module.build(extract,root/'material',scope)
+            module.verify(root/'material')
+            text=(root/'material/全文.md').read_text(encoding='utf-8').splitlines()
+            for block in index['blocks']:
+                a,b=block['md_lines'];self.assertEqual('\n'.join(text[a-1:b]),block['text'])
+            self.assertIn('群体工程',(root/'material/协议书重点.md').read_text(encoding='utf-8'))
+            self.assertEqual(module.search(root/'material','采购登记中心','协议书')['hits'],[])
+            receipt=module.search(root/'material','（8）发包人在收到进度款付款单后，按照发包人确认的当期应当支付工程进度款。','专用条款')
+            self.assertEqual(len(receipt['hits']),1)
+            self.assertEqual(receipt['hits'][0]['page'],4)
+            filtered=(root/'material/confirmed-evidence/template.md').read_text(encoding='utf-8')
+            self.assertNotIn('采购登记中心',filtered)
+            self.assertIn('<!-- PDF 物理页 2 -->',filtered)
+            altered=deepcopy(index);altered['blocks'][0]['md_lines']=[1,1]
+            write_json(root/'material/目录.json',altered)
+            with self.assertRaisesRegex(ValueError,'MD行号与正文'):module.verify(root/'material')
+            write_json(root/'material/目录.json',index)
+            node=root/'material'/index['nodes'][0]['file'];node.write_text('tampered',encoding='utf-8')
+            with self.assertRaises(ValueError):module.verify(root/'material')
+
+    def test_missing_page_refuses_complete_scope_and_keeps_explicit_gap(self):
+        module=material_reader(SKILL)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);_,extract=pdf_fixture(root)
+            scope=scope_for(module,extract);scope['nodes'][0]['expected_pages']=[2,58]
+            with self.assertRaisesRegex(ValueError,'未提取'):module.validate_scope(scope,module.blocks_from(extract)[1],module.blocks_from(extract)[0])
+            scope['nodes'][0]['status']='提取不完整'
+            nodes,_=module.validate_scope(scope,module.blocks_from(extract)[1],module.blocks_from(extract)[0])
+            self.assertEqual(nodes[0]['missing_pages'],[58])
+
+    def test_only_title_attachment_and_word_table_cells_preserve_evidence(self):
+        module=material_reader(SKILL)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);extract=root/'extract';extract.mkdir()
+            rows=[{'paragraph':1,'text':'合同协议书','underlines':[],'location':None},
+                  {'paragraph':2,'text':'附件二：担保格式','underlines':[],'location':None},
+                  {'paragraph':3,'text':'交货方式','underlines':[],'location':{'table':1,'row':1,'column':1}}]
+            write_json(extract/'extraction.json',{'source_sha256':'source','paragraphs':rows,'tables':[],'pending':[]})
+            scope={'confirmed':True,'nodes':[{'id':'a','component':'协议书','title':'协议书','status':'正文已提取','start':'B000001','end':'B000001'},
+                {'id':'b','component':'附件','title':'附件二','status':'仅标题','start':'B000002','end':'B000003'}],
+                'unavailable':[{'component':c,'status':'原件未附','reason':'原卷核实仅引用'} for c in ('通用条款','专用条款')]}
+            s=root/'scope.json';write_json(s,scope);index=module.build(extract,root/'package',s)
+            text=(root/'package/附件/b.md').read_text(encoding='utf-8')
+            self.assertIn('仅标题',text);self.assertIn('单元格',text);self.assertIn('交货方式',text)
+            data=json.loads((root/'package/目录.json').read_text(encoding='utf-8'));data['blocks'][0]['text']='伪造'
+            write_json(root/'package/目录.json',data)
+            with self.assertRaisesRegex(ValueError,'索引正文'):module.verify(root/'package')
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_merge_disjoint_ranges_keep_overlap_conflicts_and_cache_tamper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);source=root/'original.pdf';source.write_bytes(b'original')
+            def extract(name,pages):
+                _,folder=pdf_fixture(root,name,pages)
+                meta=json.loads((folder/'extraction.json').read_text(encoding='utf-8'));meta['source_sha256']=sha256(source.read_bytes()).hexdigest();write_json(folder/'extraction.json',meta)
+                return folder
+            extract('one',[(56,'字段：<u>24</u>个月')]);two=extract('two',[(57,'其他固定内容')])
+            diag={};merged=discover_evidence(root,source,diag)
+            self.assertTrue(merged);self.assertEqual(diag['evidence_discovery'],'merged_compatible_pages')
+            self.assertEqual(discover_evidence(root,source),merged)
+            meta=json.loads(merged.with_name('extraction.json').read_text(encoding='utf-8'));meta['pages'][0]['source']='changed';write_json(merged.with_name('extraction.json'),meta)
+            with self.assertRaises(ValueError):discover_evidence(root,source)
+            # 使用新根，证明真实同页冲突不会选择其中一份。
+            conflict=root/'conflict';conflict.mkdir()
+            for name,text in [('a','值：<u>24</u>'),('b','值：24')]:
+                _,folder=pdf_fixture(conflict,name,[(56,text)])
+                data=json.loads((folder/'extraction.json').read_text(encoding='utf-8'));data['source_sha256']=sha256(source.read_bytes()).hexdigest();write_json(folder/'extraction.json',data)
+            self.assertIsNone(discover_evidence(conflict,source))
+
+    def test_report_html_and_long_fragment_do_not_promote_report_masks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);md=root/'template.md';contract=root/'contract.docx'
+            md.write_text('<!-- PDF 物理页 91 -->\n监理人应全面履职，<u>及时、公正、合理的处理</u>\n<u>合同事宜。</u>',encoding='utf-8')
+            write_contract(contract,'及时、公正、合理地处理合同事宜。')
+            draft=report('<u>及时、公正、合理的处理合同事宜。</u>','及时、公正、合理地处理合同事宜。')
+            result,_=filter_report(draft,md,contract);self.assertEqual(result['differences'],[])
+            md.write_text('<!-- PDF 物理页 91 -->\n标准：金额/日',encoding='utf-8');write_contract(contract,'标准：/')
+            result,_=filter_report(report('标准：<u>金额/日</u>','标准：/'),md,contract)
+            self.assertEqual(len(result['differences']),1)
+
+
+class WorkflowTests(unittest.TestCase):
+    def exercise(self, bad_receipt=False, partial=False):
+        module=material_reader(SKILL)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);template,te=pdf_fixture(root,'template');contract,ce=pdf_fixture(root,'contract')
+            out=root/'out';out.mkdir();args=SimpleNamespace(template=template,contract=contract,out=out,skill=SKILL)
+            calls=[];logs=[]
+            class Response:
+                def to_dict(self):return {'content':'完成'}
+            async def invoke(message):
+                calls.append(message)
+                if len(calls)==1:
+                    for role,extract in [('template',te),('contract',ce)]:
+                        declared=scope_for(module,extract)
+                        if partial and role=='template':declared['nodes'][0]['status']='提取不完整'
+                        scope=root/(role+'-scope.json');write_json(scope,declared);module.build(extract,out/'materials'/role,scope)
+                elif len(calls)<=5:
+                    key,component=(('agreement','协议书'),('general','通用条款'),('special','专用条款'),('attachments','附件'))[len(calls)-2]
+                    data={'schema_version':'1.0','status':'complete','differences':[],'pending':[],'exclusions':[],'attachment_mapping':[],'coverage':[{'component':component,'description':'已核该组成'}]}
+                    if component=='协议书':
+                        row=report('','确实新增的文字')['differences'][0];row.update(id='agreement-D1',component=component,kind='clause_added');data['differences']=[row]
+                    write_json(out/'review_sections'/key/'comparison.json',data)
+                else:
+                    receipt=module.search(out/'materials/template','确实新增的文字','协议书')
+                    if bad_receipt:receipt['hits']=[{'fake':True}]
+                    write_json(out/'reverse_checks.json',{'checks':[{'id':'agreement-D1','side':'template','component':'协议书','searched_nodes':['part2'],'decision':'confirmed','reason':'完整回读对应节点后核定','searches':[receipt]}]})
+                return Response()
+            async def run():return await review(invoke,'task',args,lambda *a,**k:logs.append((a,k)))
+            if bad_receipt or partial:
+                with self.assertRaisesRegex(ValueError,'回执' if bad_receipt else '范围不完整'):asyncio.run(run())
+                self.assertEqual(json.loads((out/'structured-run.json').read_text(encoding='utf-8'))['status'],'failed')
+            else:
+                asyncio.run(run());self.assertEqual(len(calls),6)
+                self.assertEqual(json.loads((out/'structured-run.json').read_text(encoding='utf-8'))['status'],'completed')
+                validate_packages(args)
+
+    def test_staged_reading_and_reverse_delivery(self):self.exercise()
+    def test_fabricated_search_receipt_rejected(self):self.exercise(True)
+    def test_partial_range_cannot_confirm_addition(self):self.exercise(partial=True)
+
+    def test_global_model_budget_stops_and_logs_without_secret(self):
+        import autonomous_compare
+        class Client:
+            async def close(self):pass
+        class Model:
+            calls=0
+            def __init__(self,**kwargs):self.client=Client()
+            async def __call__(self,*args,**kwargs):
+                Model.calls+=1
+                return SimpleNamespace(content=[])
+        class Agent:
+            def __init__(self,**kwargs):self.model=kwargs['model']
+            def set_console_output_enabled(self,*args):pass
+            async def __call__(self,*args):
+                for _ in range(4):await self.model()
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);source=root/'source.pdf';source.write_bytes(b'fixture')
+            args=SimpleNamespace(out=root/'output',template=source,contract=source,skill=SKILL,
+                max_iters=3,timeout=30,model='fake',base_url='https://example.invalid',structured_review=True,http_transport='async')
+            console=io.StringIO()
+            with patch.object(autonomous_compare,'get_api_key',return_value='unit-secret'),patch.object(autonomous_compare,'OpenAIChatModel',Model),patch.object(autonomous_compare,'ReActAgent',Agent),contextlib.redirect_stderr(console):
+                self.assertEqual(asyncio.run(autonomous_compare.run(args)),1)
+            self.assertEqual(Model.calls,3)
+            self.assertIn('review.budget_rejected',console.getvalue());self.assertNotIn('unit-secret',console.getvalue())
+            self.assertEqual(json.loads((args.out/'structured-run.json').read_text(encoding='utf-8'))['status'],'failed')
+
+
+if __name__=='__main__':unittest.main()

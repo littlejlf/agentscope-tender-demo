@@ -1,5 +1,7 @@
 # PDF 提取日志
 
+结构化阅读材料另有INFO materials.received/written/searched和ERROR materials.failed，附trace、elapsed_ms及块/节点/命中数。查询及原文保存回执文件，日志不回显。宿主structured.stage_started/returned、materials_validated、completed、failed/cancelled记录范围整理、四组成和反向核查；stage_returned不是验证成功。fill_filter.evidence_discovered增加merged_compatible_pages与confirmed_scope_bound，真正同页冲突仍不可用。具体格式与排查见structured-review.md及宿主docs/结构化审查.md。
+
 日志使用标准错误输出中文阶段说明。每条事件都有 `trace`、阶段和 `elapsed_ms`。同一提取任务按 `trace` 关联。日志仅含统计、页码和安全诊断，原文和字形证据在输出文件内。
 
 | 级别 | 事件 | 字段和排查方式 |

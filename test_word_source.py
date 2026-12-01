@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from fill_filter import contract_text, discover_evidence, filter_report
+from fill_filter import contract_text, discover_evidence, filter_report, norm
 from test_fill_filter import report, write_contract
 from word_source import digest, doc_contract_lines, prepare_doc, reader, verify_conversion
 
@@ -57,7 +57,7 @@ class WordSourceTests(unittest.TestCase):
             root = Path(tmp); source = root / "signed.doc"; source.write_bytes(b"original DOC test double")
             meta, original = evidence(root, source)
             converted, _ = verify_conversion(source, meta)
-            self.assertEqual(contract_text(source, root), ["标准：/"])
+            self.assertEqual(contract_text(source, root), [norm("标准：/")])
             for changed in ("source", "converted", "structure", "path"):
                 with self.subTest(changed=changed):
                     source_bytes = source.read_bytes(); converted_bytes = converted.read_bytes()

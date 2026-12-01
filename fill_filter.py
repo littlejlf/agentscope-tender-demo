@@ -21,7 +21,12 @@ def digest(path):
 
 
 def norm(value):
-    return re.sub(r"\s+", "", value)
+    return ''.join(fold_char(c) for c in value if not c.isspace())
+
+
+def fold_char(char):
+    """只折叠单字符全角ASCII，保留单位等兼容字符，字符掩码长度不改变。"""
+    return chr(ord(char)-0xFEE0) if 0xFF01 <= ord(char) <= 0xFF5E else char
 
 
 class MarkedText(HTMLParser):
@@ -49,7 +54,7 @@ class MarkedText(HTMLParser):
     def handle_data(self, value):
         for char in value:
             if not char.isspace():
-                self.text.append(char)
+                self.text.append(fold_char(char))
                 self.mask.append(self.depth > 0)
 
 
@@ -57,6 +62,12 @@ def unit(markup, location):
     parsed = MarkedText(markup)
     return {"text": "".join(parsed.text), "mask": parsed.mask,
             "unsupported": parsed.unsupported, "location": location, "markup": markup}
+
+
+def quote_text(value):
+    """报告引文可带u展示标记，但排除掩码始终只取原提取证据。"""
+    parsed=MarkedText(value)
+    return None if parsed.unsupported else ''.join(parsed.text)
 
 
 def load_units(path):
@@ -91,7 +102,7 @@ def load_units(path):
                 doubtful = True
                 continue
             mask[start:end] = [True] * (end-start)
-        chars = [(c, m) for c, m in zip(text, mask) if not c.isspace()]
+        chars = [(fold_char(c), m) for c, m in zip(text, mask) if not c.isspace()]
         # 表格段落仅用于定位，不自动过滤；合并格和层级需另行核实。
         rows.append({"text": "".join(c for c, _ in chars), "mask": [m for _, m in chars],
                      "unsupported": doubtful or bool(p.get("location")),
@@ -100,28 +111,28 @@ def load_units(path):
 
 
 def locate(record, rows):
-    """限定物理页或整数段落，并要求引文覆盖完整原行且只出现一次。"""
+    """限定物理页或段落精确唯一定位，允许带锚点的长片段，拒绝短值猜测。"""
     position = source_position(record.get("template_location", {}))
     if position is None:
         return None
     key, number = position
-    quote = norm(record.get("template_quote", ""))
+    quote = quote_text(record.get("template_quote", ""))
     if type(number) is not int or not quote:
         return None
     candidates = [r for r in rows if r["location"].get(key) == number]
-    hits = []
-    for i in range(len(candidates)):
-        text, mask, selected = "", [], []
-        for row in candidates[i:]:
-            text += row["text"]
-            mask += row["mask"]
-            selected.append(row)
-            if text == quote:
-                if not any(r["unsupported"] for r in selected):
-                    hits.append({"text": text, "mask": mask, "rows": selected})
-                break
-            if not quote.startswith(text):
-                break
+    joined=''.join(r['text'] for r in candidates);mask=[m for r in candidates for m in r['mask']]
+    offsets=[];cursor=0
+    for r in candidates:offsets.append((cursor,cursor+len(r['text']),r));cursor+=len(r['text'])
+    hits=[];start=0
+    while (start:=joined.find(quote,start))>=0:
+        end=start+len(quote)
+        selected=[r for a,b,r in offsets if a<end and b>start]
+        complete=''.join(r['text'] for r in selected)==quote
+        # 短值如24不能独立定位；长句片段须有字段锚点或足够正文，仍要求同页唯一精确命中。
+        anchored=len(quote)>=6 and (bool(re.search(r'[:：]',quote)) or (len(quote)>=16 and len(re.findall(r'[\u3400-\u9fff]',quote))>=4))
+        if selected and (complete or anchored) and not any(r['unsupported'] for r in selected):
+            hits.append({'text':quote,'mask':mask[start:end],'rows':selected,'quote_offset':start})
+        start+=1
     return hits[0] if len(hits) == 1 else None
 
 
@@ -159,9 +170,13 @@ def quote_exists(quote, lines):
     if not target:
         return False
     hits = 0
+    anchored=len(target)>=6 and (bool(re.search(r'[:：]',target)) or (len(target)>=16 and len(re.findall(r'[\u3400-\u9fff]',target))>=4))
     for start in range(len(lines)):
-        value = ""
-        for line in lines[start:]:
+        first=lines[start]
+        if first==target:hits+=1
+        elif anchored:hits+=first.count(target)
+        value=first
+        for line in lines[start+1:]:
             value += line
             if value == target:
                 hits += 1
@@ -192,7 +207,8 @@ def decision(record, rows, signed_lines, blanks):
     found = locate(record, rows)
     if not found:
         return "keep_unlocated_or_ambiguous", None
-    target = norm(record.get("contract_quote", ""))
+    target = quote_text(record.get("contract_quote", ""))
+    if target is None:return "keep_contract_quote_unverified",None
     if not quote_exists(target, signed_lines):
         return "keep_contract_quote_unverified", None
     source, mask = found["text"], found["mask"]
@@ -208,7 +224,7 @@ def decision(record, rows, signed_lines, blanks):
             inside = all(mask[start:end])
         all_inside &= inside
     proof = {"template_location": record["template_location"],
-             "range_basis": "去除排版空白后的双方候选引文，Unicode字符零起点左闭右开；原行另行保留",
+             "range_basis": "去除排版空白并折叠单字符全角ASCII后的双方候选引文，Unicode字符零起点左闭右开；原行另行保留",
              "source_rows": [{"location": r["location"], "markup": r["markup"]} for r in found["rows"]],
              "changes": [{"operation": tag, "template_range": [a, b], "contract_range": [c, d]}
                          for tag, a, b, c, d in changes]}
@@ -230,7 +246,7 @@ def decision(record, rows, signed_lines, blanks):
         location_key = "page" if "page" in field else "paragraph"
         if source_position(record["template_location"]) != (location_key, field.get(location_key)):
             continue
-        prefix = norm(field["field"]) + "："
+        prefix = norm(field["field"] + "：")
         if len(found["rows"]) == 1 and source == prefix + field["placeholder"] and target.startswith(prefix):
             value = target[len(prefix):]
             if value and "：" not in value and ":" not in value:
@@ -267,8 +283,10 @@ def filter_report(report, evidence, contract, blanks=(), evidence_root=None, ski
     for item in report["pending"]:
         match = next((d for d in removed if source_position(item.get("template_location", {})) is not None and
                       source_position(item.get("template_location", {})) == source_position(d["template_location"]) and
-                      norm(item.get("template_quote", "")) == norm(d["template_quote"]) and
-                      norm(item.get("contract_quote", "")) == norm(d["contract_quote"])), None)
+                      quote_text(item.get("template_quote", "")) is not None and
+                      quote_text(item.get("template_quote", "")) == quote_text(d["template_quote"]) and
+                      quote_text(item.get("contract_quote", "")) is not None and
+                      quote_text(item.get("contract_quote", "")) == quote_text(d["contract_quote"])), None)
         if match:
             audit.append({"id": item["id"], "reason": "exclude_pending_same_evidence", "difference_id": match["id"], "original_record": item})
         else:
@@ -292,6 +310,42 @@ def filter_report(report, evidence, contract, blanks=(), evidence_root=None, ski
     return result, audit
 
 
+def merge_pdf_evidence(out, choices, source_hash):
+    """只合并来源一致且重叠页完全一致的证据；缺页保留缺页，不补造正文。"""
+    pages={};origins=[];base=None
+    for path in sorted({p for group in choices.values() for p in group},key=str):
+        if path.suffix.lower()!='.md':return None
+        meta=json.loads(path.with_name('extraction.json').read_text(encoding='utf-8-sig'))
+        if not isinstance(meta.get('pages'),list):return None
+        if base is None:base=meta
+        chunks=re.findall(r'<!-- PDF 物理页 (\d+) -->\s*([\s\S]*?)(?=<!-- PDF 物理页|\Z)',path.read_text(encoding='utf-8-sig'))
+        bodies={}
+        for number,body in chunks:bodies.setdefault(int(number),[]).append(body.rstrip())
+        audits={p['page']:p for p in meta['pages']}
+        if set(bodies)!=set(audits):return None
+        for number,body in bodies.items():
+            item={'audit':audits[number],'body':'\n'.join(body)}
+            if number in pages and pages[number]!=item:return None
+            pages[number]=item
+        origins.append({'metadata_sha256':digest(path.with_name('extraction.json')),'markdown_sha256':digest(path)})
+    if not pages:return None
+    content='\n\n'.join(f'<!-- PDF 物理页 {n} -->\n{pages[n]["body"]}' for n in sorted(pages))+'\n'
+    fingerprint=sha256(json.dumps(pages,ensure_ascii=False,sort_keys=True).encode('utf-8')).hexdigest()[:16]
+    folder=out/'.filter_evidence'/fingerprint
+    metadata={**base,'source_sha256':source_hash,'pages':[pages[n]['audit'] for n in sorted(pages)],
+              'markdown_sha256':sha256(content.encode('utf-8')).hexdigest(),'merged_from':origins,
+              'merge_note':'兼容页证据合并；不代表合同模板范围已经完整确认'}
+    if folder.exists():
+        if not (folder/'template.md').is_file() or digest(folder/'template.md')!=metadata['markdown_sha256']:raise ValueError('已存在的合并证据与当前来源不一致')
+        stored=json.loads((folder/'extraction.json').read_text(encoding='utf-8-sig'))
+        if stored.get('pages')!=metadata['pages'] or stored.get('source_sha256')!=source_hash:raise ValueError('合并证据元数据已被修改')
+        return folder/'template.md'
+    folder.mkdir(parents=True)
+    (folder/'template.md').write_text(content,encoding='utf-8',newline='\n')
+    (folder/'extraction.json').write_text(json.dumps(metadata,ensure_ascii=False,indent=2),encoding='utf-8')
+    return folder/'template.md'
+
+
 def discover_evidence(out, template, diagnostics=None, skill=None):
     """按原件、范围与内容去重；不同证据组保持歧义，不按目录名擅选。"""
     if not template.is_file():
@@ -299,6 +353,7 @@ def discover_evidence(out, template, diagnostics=None, skill=None):
     source_hash = digest(template)
     choices = {}
     for meta in out.rglob("extraction.json"):
+        if '.filter_evidence' in meta.relative_to(out).parts:continue
         data = json.loads(meta.read_text(encoding="utf-8-sig"))
         if data.get("source_sha256") != source_hash:
             continue
@@ -319,7 +374,10 @@ def discover_evidence(out, template, diagnostics=None, skill=None):
     if diagnostics is not None:
         diagnostics.update(evidence_groups=len(choices), evidence_copies=sum(map(len, choices.values())),
                            evidence_discovery="selected" if len(choices) == 1 else "conflicting" if choices else "unavailable")
-    return min(next(iter(choices.values())), key=lambda p:(len(p.parts),str(p))) if len(choices) == 1 else None
+    if len(choices)==1:return min(next(iter(choices.values())),key=lambda p:(len(p.parts),str(p)))
+    merged=merge_pdf_evidence(out,choices,source_hash) if len(choices)>1 else None
+    if merged and diagnostics is not None:diagnostics['evidence_discovery']='merged_compatible_pages'
+    return merged
 
 
 def finalize(out, contract, evidence=None, blank_path=None, skill=None):
