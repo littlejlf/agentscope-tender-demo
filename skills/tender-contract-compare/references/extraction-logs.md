@@ -20,4 +20,4 @@ INFO 记录 word.accepted、word.read_started 或 word.conversion_started、word
 
 DOC转换另记录 INFO word.conversion_verified：表示已建立原件与本轮转换结果的摘要关联，不代表全文验收。INFO word.adjacent_verified 或 WARN word.adjacent_rejected：表示同名DOCX结构内容核对通过或拒绝，均继续使用本轮转换结果。不存在同名副本时不产生该事件。Word辅助程序只向父进程返回固定stage（validate/lock/create/owner/configure/open/save）、HRESULT、异常类型及脚本行号，不透传COM异常全文；word.failed可包含这些安全字段。按stage检查目标占用、转换锁、Word安装、独立进程判定及读写状态。word.timeout说明超时并尝试清理本轮实例，不等于提取完成。未找到LibreOffice时auto可使用本机Word；两者都不可用才停止。
 
-排版等价与识别误差忽略由比对Agent按comparison.md判断，不改变以上提取事件及级别，也不清空提取器的pending或doubtful_glyphs。具体字符和依据保存于报告exclusions，未解决的字符缺口写coverage；不能把提取成功或报告交付日志解读为这些字符已核无误。控制台仍只记录阶段、状态和统计，不输出字形原文；排查时回查原提取证据与报告位置。
+排版等价与识别误差忽略由比对Agent按comparison.md判断，不改变以上提取事件及级别，也不清空提取器的pending或doubtful_glyphs。轮廓识别且形近的具体字符、来源和依据保存于报告exclusions；满足该来源与形近条件但仍无法判定的疑点写coverage。普通文本或仅有页级待核标记不能套用。不能把提取成功或报告交付日志解读为这些字符已核无误。控制台仍只记录阶段、状态和统计，不输出字形原文；排查时回查原提取证据与报告位置。
