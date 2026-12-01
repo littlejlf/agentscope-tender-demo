@@ -58,13 +58,55 @@ class FillTests(unittest.TestCase):
         self.check_case('工期：<u>12</u>天', '工期：12天', '工期：32工作日', 0)
         self.check_case('工期：<u>123</u>天', '工期：123天', '工期：1023天', 1)
 
-    def test_blank_and_slash_require_confirmed_field(self):
-        for value in ('', '/'):
-            self.check_case('地点：'+value, '地点：'+value, '地点：北京', 0)
-            self.check_case('地点：'+value, '地点：'+value, '地点：北京', 1,
-                            blank=[{"page": 91, "field": "地点", "placeholder": value, "evidence": "调用方核对原格确认为填写值"}])
+    def test_blank_requires_confirmed_field_and_whole_slash_is_placeholder(self):
+        self.check_case('地点：', '地点：', '地点：北京', 0)
+        self.check_case('地点：', '地点：', '地点：北京', 1,
+                        blank=[{"page": 91, "field": "地点", "placeholder": "", "evidence": "调用方核对原格确认为填写值"}])
+        self.check_case('地点：/', '地点：/', '地点：北京', 1)
         self.check_case('计算：金额/日', '计算：金额/日', '计算：金额/月', 0)
         self.check_case('付款方式如下：\n分两次付款', '付款方式如下：', '付款方式如下：新增义务', 0)
+
+    def test_whole_none_and_slash_preserve_fixed_anchors(self):
+        for value in ('无', '/'):
+            result, _ = self.check_case('其他约定：'+value, '其他约定：'+value, '其他约定：双方另行协商', 1)
+            self.assertEqual(result['post_filter']['filtered_semantic_placeholders'], 1)
+            self.assertEqual(result['exclusions'][0]['filter_reason'], 'exclude_whole_field_placeholder')
+            self.check_case('约定:'+value+'。', '约定:'+value+'。', '约定:书面通知。', 1)
+            self.check_case('约定：'+value+'。', '约定：'+value+'。', '约定：书面通知；', 0)
+            self.check_case('其他约定：'+value, '其他约定：'+value, '其他条件：双方另行协商', 0)
+            self.check_case('约定：'+value, '约定：'+value, '约定：填写值；费用：100元', 0)
+            self.check_case('约定：'+value, '约定：'+value, '约定：书面通知', 0, page=92)
+        self.check_case('费用：0元', '费用：0元', '费用：100元', 0)
+        self.check_case('约定：无异议', '约定：无异议', '约定：存在异议', 0)
+        self.check_case('费用：/日', '费用：/日', '费用：/月', 0)
+        self.check_case('约定：无\n约定：无', '约定：无', '约定：填写值', 0)
+        self.check_case('约定：无\n异议。', '约定：无', '约定：填写值', 0)
+        self.check_case('约定：无\n费用：100元', '约定：无', '约定：填写值', 1)
+
+    def test_word_whole_placeholder_and_linked_pending(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp);meta=root/'extraction.json';contract=root/'signed.docx'
+            meta.write_text(json.dumps({'paragraphs':[{'paragraph':2, 'text':'其他约定：无',
+                             'underlines':[], 'location':None}]}), encoding='utf-8')
+            write_contract(contract,'其他约定：书面通知')
+            draft=report('其他约定：无','其他约定：书面通知')
+            draft['differences'][0].update(kind='clause_deleted', template_location={'paragraph':2})
+            pending=deepcopy(draft['differences'][0]);pending['id']='P1';draft['pending']=[pending]
+            final,audit=filter_report(draft,meta,contract)
+            self.assertEqual(final['differences'],[])
+            self.assertEqual(final['pending'],[])
+            self.assertEqual(final['post_filter']['filtered_semantic_placeholders'],1)
+            self.assertEqual(audit[0]['proof']['semantic_placeholder']['placeholder'],'无')
+            report_path=root/'report.json';report_path.write_text(json.dumps(draft,ensure_ascii=False),encoding='utf-8')
+            original_meta=meta.read_bytes()
+            result=subprocess.run([sys.executable,'-X','utf8','fill_filter.py','--report',str(report_path),
+                                   '--template-evidence',str(meta),'--contract',str(contract),'--out',str(root/'filtered')],
+                                  capture_output=True,text=True,encoding='utf-8')
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertIn('semantic_placeholders=1',result.stdout)
+            self.assertNotIn('书面通知',result.stdout+result.stderr)
+            self.assertEqual(meta.read_bytes(),original_meta)
+            self.assertEqual((root/'filtered/comparison.draft.json').read_bytes(),report_path.read_bytes())
 
     def test_pending_exact_link_and_missing_contract_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:

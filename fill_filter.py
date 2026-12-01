@@ -176,6 +176,22 @@ def quote_exists(quote, lines):
     return hits == 1
 
 
+def whole_field_placeholder(source, target):
+    """按用户口径识别整值无或/；保留字段标签与句末锚点，拒绝串接多个字段。"""
+    match = re.fullmatch(r"(?P<field>[^:：。；;]{1,80})(?P<colon>[:：])(?P<value>无|/)(?P<tail>[。；;]?)", source)
+    if not match or not re.search(r"[A-Za-z\u3400-\u9fff]", match["field"]):
+        return None
+    prefix, tail = match["field"] + match["colon"], match["tail"]
+    if not target.startswith(prefix) or (tail and not target.endswith(tail)):
+        return None
+    # 值中再出现字段分隔符时无法确认边界，不扩大到下一字段；混合修改保留给Agent核对。
+    value = target[len(prefix):len(target)-len(tail) if tail else len(target)]
+    if ":" in value or "：" in value or len(target) < len(prefix) + len(tail):
+        return None
+    return {"field": match["field"], "placeholder": match["value"], "fixed_suffix": tail,
+            "template_value_range": [match.start("value"), match.end("value")]}
+
+
 def decision(record, rows, signed_lines, blanks):
     """变化全部位于确定填写区才排除；插入边界和混合变化保持原记录。"""
     found = locate(record, rows)
@@ -203,7 +219,18 @@ def decision(record, rows, signed_lines, blanks):
                          for tag, a, b, c, d in changes]}
     if all_inside:
         return "exclude_template_underlined_value", proof
-    # 空或/只使用调用方独立确认的完整字段；不把模型自述当作空栏证据。
+    # 原文必须是唯一定位且可读的单行/段完整字段，不能因全卷其他位置有“无”或“/”而排除。
+    placeholder = whole_field_placeholder(source, target) if len(found["rows"]) == 1 else None
+    if placeholder and not placeholder["fixed_suffix"]:
+        # “无”可能恰好断行，下一行继续“异议”等正文；没有句末锚点时仅接受文末或明确下一字段。
+        row_index = rows.index(found["rows"][0])
+        following = rows[row_index+1] if row_index+1 < len(rows) else None
+        if following and not re.match(r"[^:：。；;]{1,80}[:：]", following["text"]):
+            placeholder = None
+    if placeholder:
+        proof["semantic_placeholder"] = placeholder
+        return "exclude_whole_field_placeholder", proof
+    # 普通空值及自动规则未覆盖的占位仍采用调用方独立配置，不把模型自述当作确认依据。
     for field in blanks:
         location_key = "page" if "page" in field else "paragraph"
         if source_position(record["template_location"]) != (location_key, field.get(location_key)):
@@ -263,6 +290,7 @@ def filter_report(report, evidence, contract, blanks=(), evidence_root=None, ski
     result["difference_summary"] = {"total": len(result["differences"]), "by_component": {
         name: sum(d["component"] == name for d in result["differences"]) for name in ("协议书", "通用条款", "专用条款", "附件")}}
     result["post_filter"] = {"filtered_differences": len(removed), "filtered_pending": len(report["pending"])-len(kept_pending),
+                             "filtered_semantic_placeholders": sum(a["reason"] == "exclude_whole_field_placeholder" for a in audit),
                              "evidence_status": "available" if evidence else "unavailable_no_automatic_exclusion",
                              "note": "仅过滤确定填写变化；不证明模型报告及其他解释全部正确。原始说明和汇总以draft为准。"}
     validate_report(result)
@@ -344,7 +372,7 @@ def main():
         args.out.mkdir(parents=True)
         (args.out/"comparison.json").write_bytes(args.report.read_bytes())
         stats = finalize(args.out, args.contract, args.template_evidence, args.confirmed_blank_fields)
-        print(f"[步骤 2/2 成功] 过滤完成，原报告与依据已保留 | level=INFO event=fill_filter.completed trace={trace} elapsed_ms={int((monotonic()-started)*1000)} filtered={stats['filtered_differences']}", flush=True)
+        print(f"[步骤 2/2 成功] 过滤完成，原报告与依据已保留 | level=INFO event=fill_filter.completed trace={trace} elapsed_ms={int((monotonic()-started)*1000)} filtered={stats['filtered_differences']} semantic_placeholders={stats['filtered_semantic_placeholders']}", flush=True)
         return 0
     except Exception as error:
         import traceback
