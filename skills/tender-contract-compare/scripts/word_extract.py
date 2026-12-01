@@ -23,12 +23,121 @@ def attr(element, name="val"):
     return element.get(W + name) if element is not None else None
 
 
+class WordNumbering:
+    """按文档顺序恢复OOXML列表编号；不支持的格式保留缺口，绝不猜造序号。"""
+
+    def __init__(self, root):
+        self.instances = {attr(n, "numId"): n for n in root.findall("w:num", NS)}
+        self.abstracts = {attr(n, "abstractNumId"): n for n in root.findall("w:abstractNum", NS)}
+        self.counters = {}
+
+    def level(self, num_id, depth):
+        """按实例覆盖及抽象定义取有效层级，优先使用startOverride。"""
+        instance = self.instances[num_id]
+        abstract = self.abstracts[attr(instance.find("w:abstractNumId", NS))]
+        override = instance.find(f"w:lvlOverride[@w:ilvl='{depth}']", NS)
+        definition = override.find("w:lvl", NS) if override is not None else None
+        if definition is None:
+            definition = abstract.find(f"w:lvl[@w:ilvl='{depth}']", NS)
+        if definition is None:
+            raise ValueError("编号层级缺失或间接编号样式尚不支持")
+        start = override.find("w:startOverride", NS) if override is not None else None
+        if start is None:
+            start = definition.find("w:start", NS)
+        return definition, int(attr(start) or "1")
+
+    @staticmethod
+    def format(value, fmt):
+        """将计数转换为已支持的显示格式，未知格式交由待核流程。"""
+        if fmt in {"decimal", "decimalZero"}:
+            return str(value).zfill(2) if fmt == "decimalZero" else str(value)
+        if fmt in {"upperLetter", "lowerLetter"} and value > 0:
+            result = ""
+            while value:
+                value, digit = divmod(value-1, 26)
+                result = chr(65+digit) + result
+            return result.lower() if fmt == "lowerLetter" else result
+        if fmt in {"upperRoman", "lowerRoman"} and 0 < value < 4000:
+            result = ""
+            for number, symbol in ((1000,"M"),(900,"CM"),(500,"D"),(400,"CD"),(100,"C"),(90,"XC"),
+                                   (50,"L"),(40,"XL"),(10,"X"),(9,"IX"),(5,"V"),(4,"IV"),(1,"I")):
+                count, value = divmod(value, number)
+                result += symbol * count
+            return result.lower() if fmt == "lowerRoman" else result
+        # 中文序号、图片项目符号等不能误用阿拉伯数字替代，否则会制造固定文字差异。
+        raise ValueError("当前编号格式尚不能可靠恢复")
+
+    def resolve(self, properties):
+        """合并基础样式至直接段落格式，numId=0显式关闭自动编号。"""
+        merged = {}
+        for ppr in properties:
+            num = ppr.find("w:numPr", NS) if ppr is not None else None
+            if num is not None:
+                for key in ("numId", "ilvl"):
+                    value = attr(num.find("w:"+key, NS))
+                    if value is not None:
+                        merged[key] = value
+        num_id = merged.get("numId")
+        if not num_id or num_id == "0":
+            return None
+        depth = int(merged.get("ilvl", "0"))
+        if not 0 <= depth <= 8:
+            raise ValueError("编号层级超出OOXML范围")
+        return num_id, depth
+
+    def render(self, num_id, depth):
+        """推进独立列表计数并恢复显示前缀；正文与编号保持可分离。"""
+        definition, start = self.level(num_id, depth)
+        counts = self.counters.setdefault(num_id, {})
+        counts[depth] = counts[depth]+1 if depth in counts else start
+        # 父级递进后按lvlRestart清除子级；0表示不因父级递进重置。
+        for child in list(counts):
+            if child <= depth:
+                continue
+            level, _ = self.level(num_id, child)
+            restart = attr(level.find("w:lvlRestart", NS))
+            restart_value = int(restart) if restart is not None else child
+            if restart_value < 0:
+                raise ValueError("编号重起层级无效")
+            trigger = child-1 if restart_value > child else restart_value-1
+            if trigger == depth:
+                del counts[child]
+        fmt = attr(definition.find("w:numFmt", NS)) or "decimal"
+        pattern = attr(definition.find("w:lvlText", NS))
+        if fmt == "none":
+            label = ""
+        elif fmt == "bullet":
+            if pattern is None or any(0xE000 <= ord(c) <= 0xF8FF for c in pattern):
+                raise ValueError("图片或符号字体项目号须核对")
+            label = pattern
+        else:
+            if pattern is None:
+                raise ValueError("编号显示模板缺失")
+            legal = definition.find("w:isLgl", NS)
+            def substitute(match):
+                reference = int(match[1])-1
+                if reference > depth:
+                    raise ValueError("编号模板引用尚未定义的子级")
+                level, initial = self.level(num_id, reference)
+                form = "decimal" if legal is not None and attr(legal) not in {"0", "false", "off"} else (attr(level.find("w:numFmt", NS)) or "decimal")
+                return self.format(counts.get(reference, initial), form)
+            label = re.sub(r"%([1-9])", substitute, pattern)
+        suffix = attr(definition.find("w:suff", NS)) or "tab"
+        if suffix not in {"tab", "space", "nothing"}:
+            raise ValueError("编号后缀格式未知")
+        return {"num_id": num_id, "level": depth, "label": label,
+                "prefix": label + ({"tab":"\t", "space":" ", "nothing":""}[suffix] if label else ""),
+                "status": "restored"}
+
+
 def read_word(path):
     """按正文顺序回读段落及物理单元格，保留字符偏移和样式来源。"""
     with ZipFile(path) as archive:
         body = ET.fromstring(archive.read("word/document.xml")).find("w:body", NS)
         styles = (ET.fromstring(archive.read("word/styles.xml"))
                   if "word/styles.xml" in archive.namelist() else ET.Element("styles"))
+        numbering = WordNumbering(ET.fromstring(archive.read("word/numbering.xml"))
+                                  if "word/numbering.xml" in archive.namelist() else ET.Element("numbering"))
     if body is None:
         raise ValueError("缺少可读的 Word 正文")
     definitions = {attr(style, "styleId"): style for style in styles.findall("w:style", NS)}
@@ -96,6 +205,21 @@ def read_word(path):
             content.append(text)
             offset += len(text)
         original = "".join(content)
+        number_info = None
+        raw_text = original
+        try:
+            identity = numbering.resolve([*(s.find("w:pPr", NS) for s in reversed(pchain)), ppr])
+            if identity:
+                number_info = numbering.render(*identity)
+                prefix = number_info["prefix"]
+                original = prefix + original
+                # 原有下划线偏移仅覆盖正文，不把新恢复的编号误标为填写范围。
+                for mark in marks:
+                    mark["start"] += len(prefix)
+                    mark["end"] += len(prefix)
+        except (KeyError, ValueError, TypeError):
+            number_info = {"status": "unresolved"}
+            pending.append({"paragraph": len(paragraphs)+1, "reason": "自动编号定义或格式未能可靠恢复，须核对页面"})
         for mark in marks:
             mark["kind"] = "带字格式线" if original[mark["start"]:mark["end"]].strip() else "空白格式线"
         for match in re.finditer(r"_{2,}|＿{2,}", original):
@@ -115,6 +239,8 @@ def read_word(path):
             pending.append({"paragraph": number, "reason": "包含图形、修订、域或嵌入对象，须核对正文范围"})
         paragraphs.append({"paragraph": number, "text": original, "style": pstyle,
                            "location": location, "underlines": sorted(marks, key=lambda mark: mark["start"])})
+        if number_info:
+            paragraphs[-1].update(raw_text=raw_text, numbering=number_info)
 
     def walk(container, location=None):
         for child in container:
@@ -273,6 +399,9 @@ def main():
         log(f"已读取正文、表格和下划线候选 | paragraphs={len(result['paragraphs'])} "
             f"tables={len(result['tables'])} underlines={marks} pending={len(result['pending'])} status={status}",
             "word.extracted")
+        numbered = [p["numbering"] for p in result["paragraphs"] if "numbering" in p]
+        log(f"已核对Word自动编号 | restored={sum(n['status']=='restored' for n in numbered)} "
+            f"unresolved={sum(n['status']=='unresolved' for n in numbered)}", "word.numbering_checked")
         step = 3
         args.out.mkdir(parents=True, exist_ok=False)
         if converted_bytes is not None:

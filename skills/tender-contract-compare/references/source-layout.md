@@ -21,6 +21,10 @@ DOC 输出另含 source-converted.docx。extraction.json 的 source_sha256 对�
 
 extraction.json 按主文档顺序记录段落、表格行列和合并标记。下划线记录保留 Unicode 字符偏移、左右文、格式来源及待核对标记。制表位底线、段落底边框、图形、修订和域需结合原件核对。语义空栏和范围确认依照本文下节。页眉、页脚、脚注和文本框不作为主文档正文提取。如合同组成显式引用这些内容，应另外核实。
 
+Word自动编号从段落/继承样式的numPr与numbering.xml恢复，支持十进制、两位数字、拉丁字母、罗马数字和可直接表达的项目符号、多级引用、起始值覆盖、独立列表与重起。text包含恢复的显示编号；raw_text保留未加编号的正文；numbering记录来源num_id/level、label、prefix及状态。下划线正文区间随前缀移动，不把恢复编号自动扩大为填写范围。未知格式、间接定义缺失、图片或私用符号字体项目号等保留原始正文，状态unresolved并记pending，不伪造数字。中文等未支持格式不能声称已恢复，须回查页面。纯编号调整按comparison.md核实实际内容和引用目标后忽略。
+
+旧Word提取JSON和DOC转换结构签名不含恢复编号，修改解析器后应在新目录重新提取；不要把新旧产物混用，也不要覆盖历史报告。编号重起与覆盖定义依据[微软LevelRestart说明](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.levelrestart?view=openxml-3.0.1)和[StartOverride说明](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.startoverridenumberingvalue?view=openxml-3.0.1)。
+
 ## 运行随包的 PDF 提取脚本
 
 宿主需能读取文件并运行 Python 3.10+。在宿主的 Python 环境安装随包 scripts/requirements.txt 声明的依赖。PyMuPDF 提取 PDF 结构，fontTools、NumPy 和 SciPy 用于矢量字形匹配。脚本路径按技能目录解析。

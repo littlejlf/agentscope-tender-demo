@@ -1,5 +1,7 @@
 # AgentScope 招标合同 Skill 示例
 
+Word提取现恢复自动编号并保留raw_text/numbering来源；合同引文回读使用同一读取器。新增word.numbering_checked统计恢复及未解决段落数，遇未知编号回查extraction.json及页面。不影响正文及归属的纯编号调整由Agent忽略，引用目标和正文数值变化仍核对。须新建目录重提取，旧报告和旧评估不自动改写；支持范围见Skill的references/source-layout.md。
+
 当前单组及批量入口通过credentials.py读取密钥：环境变量优先，否则读取本机local_credentials.py中的DASHSCOPE_API_KEY字符串常量。本机配置已按用户要求填入，且由.gitignore排除；不需要在PowerShell重复输入。读取器只解析常量，不执行配置代码，不输出凭据。迁移时本地配置需单独提供，不在Git仓库内。
 
 剩余五组批量入口为[batch_compare.py](batch_compare.py)，默认并发2组、每组600轮；跳过D地块和已跑的老旧小区DOCX，按需显式选择。使用独立进程/上下文/输出目录，保留无效JSON、子日志和batch-summary.json，不向模型提供答案。[批量运行命令与日志节点](docs/批量运行.md)。

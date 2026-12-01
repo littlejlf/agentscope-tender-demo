@@ -12,8 +12,6 @@ import re
 import sys
 from time import monotonic
 from uuid import uuid4
-from xml.etree import ElementTree as ET
-from zipfile import ZipFile
 
 from review_contract import validate_report
 
@@ -144,11 +142,8 @@ def source_position(location):
 def contract_text(path, evidence_root=None, skill=None):
     """从合同原件核对引文确实存在；不使用合同下划线决定排除边界。"""
     if path.suffix.lower() == ".docx":
-        with ZipFile(path) as archive:
-            root = ET.fromstring(archive.read("word/document.xml"))
-        ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
-        return [value for p in root.findall(".//w:p", ns)
-                if (value := norm("".join(t.text or "" for t in p.findall(".//w:t", ns))))]
+        from word_source import reader
+        return [norm(p["text"]) for p in reader(skill).read_word(path)["paragraphs"] if p["text"].strip()]
     if path.suffix.lower() == ".pdf":
         import pymupdf
         with pymupdf.open(path) as document:

@@ -14,6 +14,8 @@
 
 ## Word 入口
 
+INFO word.numbering_checked记录restored与unresolved段落数，附trace、阶段及elapsed_ms。unresolved的具体原因和段落位置写入extraction.json的pending，先检查编号定义、样式继承、起始值及格式，再回查页面；不把编号未恢复称为原文删除。恢复成功不代表编号调整影响合同内容，须按比对规则另判。失败、不可用、超时仍使用原有word.failed/unavailable/timeout节点，不输出编号正文或原件全文。
+
 宿主局部填写过滤另支持用户指定的命名字段整值“无”或“/”占位口径；fill_filter.completed的INFO统计增加semantic_placeholders，对应产物filtered_semantic_placeholders。统计不改变真实下划线识别数量，不输出字段原文；按filter_decisions.json的exclude_whole_field_placeholder回查具体依据。它不代表表格、续行、范围不明或缺证据的值已自动处理。
 
 PDF输出现在记录source_path、source_sha256及markdown_sha256；Word输出记录source_path、source_sha256，用于宿主区分模板、合同及被修改的中间产物。摘要只写产物，不在控制台输出正文。旧产物缺少摘要时宿主不能自动认定来源，需调用方显式提供模板证据。提取事件和级别不变。
