@@ -11,6 +11,7 @@ import traceback
 from review_contract import REPORT_INSTRUCTION, REPORT_FORMAT_INSTRUCTION
 from review_delivery import ensure_delivery, inspect_delivery
 from fill_filter import discover_evidence, finalize
+from credentials import get_api_key
 from time import monotonic
 from uuid import uuid4
 
@@ -126,7 +127,8 @@ async def run(args):
     try:
         if args.out.exists() or args.max_iters < 1 or args.timeout < 1:
             raise ValueError("请使用新输出目录和正数运行限制")
-        if not os.environ.get("DASHSCOPE_API_KEY") or not (args.skill / "SKILL.md").is_file():
+        api_key = get_api_key()
+        if not api_key or not (args.skill / "SKILL.md").is_file():
             raise ValueError("请核对模型凭据与 Skill 目录")
         if not args.template.exists() or not args.contract.exists() or (previous and not previous.is_file()):
             raise ValueError("输入材料或待复核报告不存在")
@@ -157,7 +159,7 @@ async def run(args):
     if transport == "sync-thread":
         client_options["http_client"] = httpx.AsyncClient(transport=ThreadedHTTPTransport(), timeout=60.0)
     model = LoggedModel(
-        model_name=args.model, api_key=os.environ["DASHSCOPE_API_KEY"], stream=False,
+        model_name=args.model, api_key=api_key, stream=False,
         client_kwargs=client_options, generate_kwargs={"extra_body": {"enable_thinking": False}},
     )
     log(1, "已挂载 Skill 和四个内置工具，TLS证书校验开启", "agent.ready", transport=transport)

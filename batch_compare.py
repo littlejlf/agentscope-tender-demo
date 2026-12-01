@@ -13,6 +13,7 @@ from time import monotonic
 from uuid import uuid4
 
 from review_contract import validate_report
+from credentials import get_api_key
 
 ROOT = Path(__file__).resolve().parent
 PRINT_LOCK = Lock()
@@ -139,8 +140,8 @@ def run(args):
             log("[预览完成] 未启动模型，不读取或输出凭据", "batch.preview", jobs=",".join(j["id"] for j in jobs),
                 concurrency=args.concurrency, max_iters=args.max_iters, timeout=args.timeout)
             return 0
-        if not os.environ.get("DASHSCOPE_API_KEY"):
-            raise ValueError("未提供DASHSCOPE_API_KEY环境变量")
+        if not get_api_key():
+            raise ValueError("未提供环境变量或本地Python密钥配置")
         args.out.mkdir(parents=True, exist_ok=False)
     except (OSError, ValueError) as error:
         # 原因仅取本程序的固定校验文案；OS异常不回显完整参数或上游内容。

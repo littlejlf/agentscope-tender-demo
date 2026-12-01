@@ -2,5 +2,6 @@
 __pycache__/
 output*/
 .env
+local_credentials.py
 test-materials/
 evaluation-nine-*/

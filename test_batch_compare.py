@@ -36,7 +36,7 @@ class BatchTests(unittest.TestCase):
             self.assertNotIn('答案',str(commands));self.assertNotIn('海淀区D地块',str(commands))
 
     def test_preview_without_key_and_missing_key_rejected(self):
-        with tempfile.TemporaryDirectory() as tmp,patch.dict(os.environ,{},clear=True):
+        with tempfile.TemporaryDirectory() as tmp,patch.dict(os.environ,{},clear=True),patch.object(batch,'get_api_key',return_value=''):
             args=args_for(Path(tmp));args.list_only=True;logs=io.StringIO()
             with redirect_stdout(logs):
                 self.assertEqual(batch.run(args),0)
