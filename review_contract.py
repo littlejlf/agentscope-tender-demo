@@ -12,6 +12,7 @@ clause、template_location、contract_location、template_quote、contract_quote
 整份新增或删除时缺失一侧仍提供合同范围核对依据，不虚构页码。引文和说明用字符串。
 pending每条有唯一非空id及description，并尽可能保留双方位置和引文。
 没有内容的数组使用[]。不要读取或寻找测试答案。"""
+REPORT_FORMAT_INSTRUCTION = REPORT_INSTRUCTION
 REPORT_INSTRUCTION += """已确认属于原模板下划线或空栏的值变化一律排除，即使填写为/、无、0，
 或看似改变金额、责任，也不得增加实质变化例外。合同侧是否有下划线不改变模板边界。
 字段名、单位、条件等固定部分变化仍报告；明确变化只放differences，不因业务疑问重复放pending。

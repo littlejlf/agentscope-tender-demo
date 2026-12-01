@@ -8,7 +8,7 @@
 
 当前内置工具入口为 autonomous_compare.py，报告结构为1.0；离线评分入口为 evaluate_review.py。完整命令、人工判分约定、公式及错误案例输出见 [运行与评分](docs/运行与评分.md)。评分端不调用模型；答案只供离线验收。结构校验通过不代表语义正确。新增评分日志含接收、等待人工核定、校验通过、完成、拒绝和异常节点；字段与排查见该文档。
 
-报告交付失败现区分具体原因；代理末次回复保存到本次输出目录agent-final-N.json，并在同一上下文最多补交2次，沿用总超时。delivery.checked/retry/missing与run.json的delivery_state用于定位交付阶段，不代表审查语义验收。该文件可能含合同引文，不输出至控制台。
+报告交付失败现区分具体原因；原Agent只审查一次，末次回复保存到agent-final-1.json。结构修复最多2次，每次只调用一次无工具模型，不重启原审查Agent，沿用总超时。delivery.checked/retry/missing与run.json的delivery_state用于定位交付阶段，不代表审查语义验收。该文件可能含合同引文，不输出至控制台。
 
 当前真实项目 compare 入口已改为模型自主检索比较。配置 DASHSCOPE_API_KEY 后运行 real_contract_run.py 的 compare 阶段，结果写入各项目 AgentScope自主比对。模型按需读取的文本会发送至所配置的百炼端点。此前完整比对目录保留历史规则结果。
 在 Python 3.12 和 AgentScope 1.0.18 上运行。示例通过 Toolkit.register_agent_skill 注册整个目录，ReActAgent 自动注入 Skill 元数据。两个工具分别读取已注册的 SKILL.md、运行固定的包内 PDF 入口。PDF、物理页范围和输出目录由调用方指定。提取在本地进行，模型只收到 Skill 说明及状态和计数。
@@ -155,3 +155,5 @@ attachments 是历史确定性附件核查的显式入口，输出在原件目�
 本次内置工具入口已通过实际 deepseek-v4.1-flash 联调，结果保存在 output-builtin-tools-acceptance。模型检出工期固定单位、回复期限、附件多出和附件缺少4项预期变化；正常填写、同格断行及附件改号没有进入 differences。模型另保留4项待核，status 为 partial，不能称为完整语义验收通过。已验证四个注册对象均为 SDK 原函数，中文读写、Python执行、失败/超时及日志脱敏检查通过。日志中的 safe_stack 只含文件名、行号和函数名，不含源码行、局部变量或请求正文。
 
 工作目录Skill已移除固定文字比较、附件比较及对应回归脚本。旧scope_compare_test.py、scope_discovery_test.py和real_contract_run.py的attachments阶段为历史验收入口，现明确拒绝执行；请使用autonomous_compare.py和离线评分。长PDF先由模型定位实际合同范围，再调用提取入口处理必要页面，不默认全卷矢量恢复。
+
+格式修复仅接收既有报告和格式诊断，缺少文件或JSON不可读时停止，不重新审查。format_repair.requested/completed/rejected/unavailable分别表示请求、完成、内容保护拒绝和无法修复；日志不输出原报告。规则、次数及排查见docs/运行与评分.md。
