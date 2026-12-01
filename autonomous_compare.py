@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from collections import defaultdict
 import json
 import os
 from pathlib import Path
@@ -13,11 +14,13 @@ from review_contract import REPORT_INSTRUCTION, REPORT_FORMAT_INSTRUCTION
 from review_delivery import ensure_delivery, inspect_delivery
 from fill_filter import discover_evidence, finalize
 from credentials import get_api_key
+from execution_trace import child_timings, current_stage, prompt_stats, tool_metadata
 from time import monotonic
 from uuid import uuid4
 from datetime import datetime, timezone
 
 import httpx
+from openai import APITimeoutError
 from agentscope.agent import ReActAgent
 from agentscope.formatter import OpenAIChatFormatter
 from agentscope.message import Msg
@@ -61,7 +64,7 @@ def safe_error_chain(error):
     return ">".join(chain)
 
 
-def builtin_toolkit(skill, log):
+def builtin_toolkit(skill, log, tool_requests=None):
     """原样注册 AgentScope 内置工具；中间件只观察状态，不改参数或返回值。"""
     toolkit = Toolkit()
     toolkit.register_agent_skill(str(skill.resolve()))
@@ -69,13 +72,22 @@ def builtin_toolkit(skill, log):
     names = {function.__name__ for function in functions}
     for function in functions:
         toolkit.register_tool_function(function)
+    tool_requests = {} if tool_requests is None else tool_requests
+    tool_number = 0
 
     async def observe_tools(kwargs, next_handler):
         """记录工具开始、结束、失败与取消，正文及工具参数只传给代理。"""
-        name = kwargs["tool_call"]["name"]
-        name = name if name in names else "unregistered"
+        nonlocal tool_number
+        call = kwargs["tool_call"]
+        name = call["name"] if call["name"] in names else "unregistered"
+        tool_number += 1
+        fields = {"tool": name, "tool_number": tool_number, "stage": current_stage(),
+                  "model_request": tool_requests.pop(call.get("id"), None),
+                  **tool_metadata(name, call.get("input"))}
         began, status, exit_code, cause, stack = monotonic(), "success", None, "", ""
-        log(2, "开始执行内置工具", "tool.started", tool=name)
+        result_chars = 0
+        seen_child_events = set()
+        log(2, "开始执行内置工具", "tool.started", **fields)
         try:
             async for result in await next_handler(**kwargs):
                 # 只识别 SDK 的错误外壳，避免把原文或程序输出写入日志。
@@ -83,11 +95,18 @@ def builtin_toolkit(skill, log):
                     if block.get("type") != "text":
                         continue
                     text = block["text"]
+                    result_chars += len(text)
                     match = re.match(r"<returncode>(-?\d+)</returncode>", text)
                     if match:
                         exit_code = int(match[1])
                         if exit_code != 0:
                             status = "timeout" if "TimeoutError:" in text else "failed"
+                        for evidence in child_timings(text[match.end():]):
+                            key = tuple(evidence.values())
+                            if key not in seen_child_events:
+                                seen_child_events.add(key)
+                                log(2, '工具已返回 Skill 脚本的阶段计时', 'skill.child_event',
+                                    evidence['child_level'], **fields, **evidence)
                     elif text.startswith(("Error:", "FunctionNotFoundError:", "FunctionInactiveError:")):
                         status = "failed"
                 if result.is_interrupted:
@@ -106,9 +125,9 @@ def builtin_toolkit(skill, log):
             message = {"success": "内置工具执行结束", "failed": "内置工具执行失败，请回查工具诊断",
                        "timeout": "内置工具执行超时", "cancelled": "内置工具执行已取消"}[status]
             log(2, message, "tool.completed" if status == "success" else "tool." + status,
-                "INFO" if status in {"success", "cancelled"} else "ERROR", tool=name,
+                "INFO" if status in {"success", "cancelled"} else "ERROR", **fields,
                 status=status, exit_code=exit_code, tool_elapsed_ms=int((monotonic() - began) * 1000),
-                cause_chain=cause, safe_stack=stack)
+                result_chars=result_chars, cause_chain=cause, safe_stack=stack)
 
     toolkit.register_middleware(observe_tools)
     return toolkit
@@ -118,12 +137,47 @@ async def run(args):
     """提供原始输入路径，让代理用内置工具读取、检索并直接写出结果。"""
     trace, start = uuid4().hex[:12], monotonic()
     started_at = datetime.now(timezone.utc).isoformat()
+    trace_path = args.out / 'execution-trace.jsonl'
+    trace_available = True
+    timing = defaultdict(dict)
+    active = {}
+    timed_events = {'model.requested', 'model.responded', 'model.failed', 'model.timeout', 'model.cancelled',
+                    'tool.started', 'tool.completed', 'tool.failed', 'tool.timeout', 'tool.cancelled', 'skill.child_event',
+                    'review.waiting', 'review.budget_rejected', 'structured.stage_started',
+                    'structured.stage_finished', 'structured.stage_skipped', 'structured.format_degraded',
+                    'structured.host_timing', 'fill_filter.started', 'fill_filter.completed', 'fill_filter.failed',
+                    'delivery.completed', 'delivery.missing', 'review.failed', 'review.timeout', 'review.cancelled'}
 
     def log(step, message, event, level="INFO", **fields):
+        nonlocal trace_available
+        elapsed = int((monotonic() - start) * 1000)
         details = " ".join(f"{name}={value}" for name, value in fields.items())
         print(f"[步骤 {step}/3] {message} | level={level} event={event} trace={trace} "
-              f"elapsed_ms={int((monotonic() - start) * 1000)} {details}",
+              f"elapsed_ms={elapsed} {details}",
               file=sys.stderr, flush=True)
+        if event not in timed_events:
+            return
+        for kind, id_field in (('model', 'model_request'), ('tool', 'tool_number')):
+            if not event.startswith(kind + '.'):
+                continue
+            key = (kind, fields[id_field])
+            if event in ('model.requested', 'tool.started'):
+                active[key] = (fields['stage'], fields.get('tool', fields.get('purpose')), elapsed)
+            else:
+                active.pop(key, None)
+                label = fields.get('tool', 'model_' + fields.get('purpose', 'review'))
+                totals = timing[fields['stage']].setdefault(label, {'calls': 0, 'total_ms': 0})
+                totals['calls'] += 1
+                totals['total_ms'] += fields[kind + '_elapsed_ms']
+        if trace_available:
+            try:
+                with trace_path.open('a', encoding='utf-8') as stream:
+                    stream.write(json.dumps(dict(step=step, event=event, level=level, trace=trace,
+                                                 elapsed_ms=elapsed, **fields), ensure_ascii=False) + '\n')
+            except OSError as error:
+                trace_available = False
+                log(step, '详细日志文件写入失败，仍保留控制台诊断', 'trace.write_failed', 'WARN',
+                    error_type=type(error).__name__)
 
     log(1, "收到合同审查请求，校验输入路径和模型配置", "review.received")
     previous = getattr(args, "previous_review", None)
@@ -173,27 +227,52 @@ async def run(args):
         (args.out / "run.json").write_text(json.dumps({"trace":trace,"agent_execution":"preparation_failed","semantic_accuracy_verified":False},ensure_ascii=False,indent=2),encoding="utf-8")
         return 1
 
-    toolkit = builtin_toolkit(args.skill, log)
+    tool_requests = {}
+    toolkit = builtin_toolkit(args.skill, log, tool_requests)
 
     class LoggedModel(OpenAIChatModel):
         async def __call__(self, *values, **kwargs):
             # 分阶段会多次调用同一个Agent，结构化模式按全流程限制模型请求，避免每阶段另获600轮。
-            if getattr(args,'structured_review',False):
-                self.review_requests=getattr(self,'review_requests',0)+1
-                if self.review_requests>args.max_iters:
-                    args._review_budget_exhausted = True
-                    log(2,'结构化审查达到全流程模型轮数上限，停止并保留产物','review.budget_rejected','ERROR')
-                    raise RuntimeError('结构化审查总轮数已用完')
-            log(2, "请求模型自主选择阅读、检索或比较步骤", "model.requested")
+            count = getattr(self, 'review_requests', 0)
+            stage = current_stage()
+            if getattr(args, 'structured_review', False) and count >= args.max_iters:
+                args._review_budget_exhausted = True
+                log(2, '结构化审查达到全流程模型轮数上限，停止并保留产物', 'review.budget_rejected', 'ERROR', stage=stage)
+                raise RuntimeError('结构化审查总轮数已用完')
+            self.review_requests = count + 1
+            purpose = kwargs.pop('_trace_purpose', 'review')
+            fields = {'stage': stage, 'model_request': count + 1, 'purpose': purpose}
+            messages = kwargs.get('messages', values[0] if values else None)
+            log(2, '已发起模型请求，等待响应', 'model.requested', **fields,
+                prompt_source='format_repair' if purpose == 'format_repair' else 'agent_context',
+                **prompt_stats(messages))
+            began = monotonic()
             try:
                 result = await super().__call__(*values, **kwargs)
-            except Exception as error:
-                log(2, "模型请求失败，请检查接口与访问权限", "model.failed", "ERROR",
-                    cause_chain=safe_error_chain(error),
-                    http_status=getattr(error, "status_code", None) or "未获得HTTP状态")
+            except asyncio.CancelledError:
+                log(2, '模型请求已取消', 'model.cancelled', 'WARN', **fields,
+                    model_elapsed_ms=int((monotonic() - began) * 1000))
                 raise
-            log(2, "模型已返回下一步判断", "model.responded",
-                tool_calls=sum(block["type"] == "tool_use" for block in result.content))
+            except Exception as error:
+                is_timeout = isinstance(error, (TimeoutError, httpx.TimeoutException, APITimeoutError))
+                code = getattr(error, 'status_code', None)
+                log(2, '模型请求等待超时' if is_timeout else '模型请求失败，请检查接口与访问权限',
+                    'model.timeout' if is_timeout else 'model.failed', 'ERROR', **fields,
+                    model_elapsed_ms=int((monotonic() - began) * 1000), cause_chain=safe_error_chain(error),
+                    safe_stack='>'.join(f'{Path(frame.filename).name}:{frame.lineno}:{frame.name}'
+                                        for frame in traceback.extract_tb(error.__traceback__)[-6:]),
+                    http_status=code if type(code) is int else '未获得HTTP状态')
+                raise
+            duration = int((monotonic() - began) * 1000)
+            calls = [block for block in result.content if block.get('type') == 'tool_use']
+            for call in calls:
+                if isinstance(call.get('id'), str):
+                    tool_requests[call['id']] = fields['model_request']
+            usage = getattr(result, 'usage', None)
+            token_counts = {name: value for name in ('input_tokens', 'output_tokens')
+                            if type(value := getattr(usage, name, None)) is int}
+            log(2, '模型已返回下一步判断', 'model.responded', **fields,
+                model_elapsed_ms=duration, tool_calls=len(calls), **token_counts)
             return result
 
     transport = getattr(args, "http_transport", "async")
@@ -244,7 +323,12 @@ async def run(args):
     async def heartbeat():
         while True:
             await asyncio.sleep(30)
-            log(2, "审查仍在执行，等待模型或内置工具完成", "review.waiting")
+            now = int((monotonic() - start) * 1000)
+            if not active:
+                log(2, '审查仍在执行，当前没有等待中的模型或内置工具调用', 'review.waiting')
+            for (kind, number), (stage, operation, since) in list(active.items()):
+                log(2, '仍在等待模型响应' if kind == 'model' else '仍在等待内置工具完成', 'review.waiting',
+                    stage=stage, wait_kind=kind, call_number=number, operation=operation, waiting_ms=now - since)
 
     waiting = asyncio.create_task(heartbeat())
     failure = None
@@ -266,7 +350,7 @@ async def run(args):
              "只补齐版本、空数组等结构字段；状态缺失或无效只能标partial。缺少事实无法修复时返回error对象，不能编造。"
              "只返回JSON对象，不调用工具。" + REPORT_FORMAT_INSTRUCTION},
             {"role": "user", "content": json.dumps({"validation_error": hint, "existing_report": original}, ensure_ascii=False)},
-        ], tools=None)
+        ], tools=None, _trace_purpose='format_repair')
         text = "".join(block.get("text", "") for block in response.content if block.get("type") == "text").strip()
         if text.startswith("```json") and text.endswith("```"):
             text = text[7:-3].strip()
@@ -314,7 +398,10 @@ async def run(args):
             "delivery_state": delivery_state,
             "started_at": started_at, "finished_at": datetime.now(timezone.utc).isoformat(),
             "elapsed_ms": int((monotonic()-start)*1000),
-            "model_requests": min(getattr(model, 'review_requests', 0), args.max_iters),
+            "model_requests": getattr(model, 'review_requests', 0),
+            "execution_trace": 'execution-trace.jsonl' if trace_path.is_file() else None,
+            "execution_trace_write_failed": not trace_available,
+            "call_timing_by_stage": timing,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
     if failure:
         state, partial = inspect_delivery(args.out/'comparison.json')

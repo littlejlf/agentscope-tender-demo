@@ -12,6 +12,7 @@ import traceback
 from types import SimpleNamespace
 from review_contract import validate_report
 from review_delivery import inspect_delivery, preserve_review_content
+from execution_trace import trace_stage
 
 PARTS = (('agreement','协议书'),('general','通用条款'),('special','专用条款'),('attachments','附件'))
 REVERSE_KINDS={'clause_added','clause_deleted','attachment_added','attachment_missing'}
@@ -357,7 +358,8 @@ async def _review(invoke, task, args, log, repair=None):
         dump(out/'structured-run.json', workflow)
         log(2, '开始结构化审查阶段', 'structured.stage_started', stage=name)
         try:
-            response = await invoke(message)
+            with trace_stage(name):
+                response = await invoke(message)
             dump(out/('stage-'+name+'-response.json'), response.to_dict())
             workflow['stages'].append(name)
             detail['status'] = 'returned'
@@ -377,7 +379,7 @@ async def _review(invoke, task, args, log, repair=None):
             log(2, '本阶段调用结束，耗时和状态已保存', 'structured.stage_finished', stage=name,
                 status=detail['status'], stage_elapsed_ms=detail['stage_elapsed_ms'])
 
-    async def load_report(path, component):
+    async def load_report(path, component, stage_name):
         state, report = inspect_delivery(path)
         if state == 'valid':
             return report
@@ -392,7 +394,8 @@ async def _review(invoke, task, args, log, repair=None):
                 except ValueError as error:
                     hint = str(error)
                 try:
-                    fixed = await repair(original, hint)
+                    with trace_stage(stage_name):
+                        fixed = await repair(original, hint)
                     dump(path.with_name(f'format-repair-candidate-{attempt}.json'), fixed)
                     validate_report(fixed)
                     preserve_review_content(original, fixed)
@@ -400,7 +403,7 @@ async def _review(invoke, task, args, log, repair=None):
                     return fixed
                 except Exception as error:
                     log(2, '格式修复未通过，保留候选并尝试交付可读记录', 'structured.format_degraded', 'WARN',
-                        error_type=type(error).__name__, attempt=attempt)
+                        stage=stage_name, error_type=type(error).__name__, attempt=attempt)
                     if getattr(args, '_review_budget_exhausted', False):
                         break
         log(2, '本阶段报告未完整交付，按实际可读记录降级保存', 'structured.report_degraded', 'WARN', delivery_state=state)
@@ -419,7 +422,10 @@ async def _review(invoke, task, args, log, repair=None):
 用 --scope 范围JSON --extraction 原提取目录 --out {out/'materials/template'} 或 {out/'materials/contract'}。
 目录无法确认时直接提交已提取正文与候选位置。准备阶段不比较差异、不写comparison.json、不通读另一侧全部正文来提前审查。完成登记后结束。'''
     await stage('prepare', instructions)
+    recovering = monotonic()
     module, indices = recover_materials(args, log)
+    log(2, '宿主已完成材料读取与来源校验', 'structured.host_timing', stage='prepare',
+        method='recover_materials', method_elapsed_ms=int((monotonic() - recovering) * 1000))
     checkpoint()
     parts = out/'review_sections'
     parts.mkdir(exist_ok=True)
@@ -446,7 +452,7 @@ async def _review(invoke, task, args, log, repair=None):
 新增删除留给反向阶段核实。写 {folder/'comparison.json'}，用1.0五数组，本阶段id以{key}-开头。
 coverage声明component={component}，记录范围、已核实部分及缺口。及时保存，完成后回读。'''
             await stage(key, message)
-            reports[key] = await load_report(folder/'comparison.json', component)
+            reports[key] = await load_report(folder/'comparison.json', component, key)
             if not any(r.get('component')==component for r in reports[key]['coverage']):
                 reports[key]['status'] = 'partial'
                 reports[key]['coverage'].append({'component': component, 'description': '阶段覆盖说明不完整，保留已有候选。'})
@@ -462,8 +468,11 @@ coverage声明component={component}，记录范围、已核实部分及缺口。
 同一查询和范围可复用真实回执。零命中需结合范围完整性。未确认范围时只将该条转pending，其他固定差异保留。
 保存 {out/'reverse_checks.json'}，结构{{"checks":[{{"id":"候选id","side":"template或contract","component":"对应组成","searched_nodes":["对方组成全部节点id"],"decision":"confirmed/withdrawn/unresolved","reason":"核查依据","searches":[脚本完整回执]}}]}}。
 更新comparison.json，撤回误报留exclusions，其他记录保留。结束后回读。''')
-    final = await load_report(out/'comparison.json', None)
+    final = await load_report(out/'comparison.json', None, 'reverse')
+    verifying = monotonic()
     final, audit = reconcile_reverse(out, module, indices, merged, final)
+    log(2, '宿主已完成反向回执校验', 'structured.host_timing', stage='reverse',
+        method='reconcile_reverse', method_elapsed_ms=int((monotonic() - verifying) * 1000))
     if merged['status']=='partial' or any(d['status']!='returned' for d in workflow['stage_details']):
         final['status'] = 'partial'
     dump(out/'reverse_validation.json', audit)
