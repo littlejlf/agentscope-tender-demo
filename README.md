@@ -167,3 +167,6 @@ attachments 是历史确定性附件核查的显式入口，输出在原件目�
 工作目录Skill已移除固定文字比较、附件比较及对应回归脚本。旧scope_compare_test.py、scope_discovery_test.py和real_contract_run.py的attachments阶段为历史验收入口，现明确拒绝执行；请使用autonomous_compare.py和离线评分。长PDF先由模型定位实际合同范围，再调用提取入口处理必要页面，不默认全卷矢量恢复。
 
 格式修复仅接收既有报告和格式诊断，缺少文件或JSON不可读时停止，不重新审查。format_repair.requested/completed/rejected/unavailable分别表示请求、完成、内容保护拒绝和无法修复；日志不输出原报告。规则、次数及排查见docs/运行与评分.md。
+
+
+结构化流程现在按健壮性设计：材料目录缺失时仍会让模型从原件路径继续，父子范围重叠自动拆分，单条反向回执失败只转为pending，阶段中断保留检查点并交付partial。`delivery_state=valid`仅表示报告结构可读，不表示语义准确。详见[结构化审查](docs/结构化审查.md)。

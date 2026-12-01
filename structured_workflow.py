@@ -4,6 +4,12 @@ from hashlib import sha256
 import importlib.util
 import json
 from pathlib import Path
+from copy import deepcopy
+from datetime import datetime, timezone
+from time import monotonic
+import asyncio
+import traceback
+from types import SimpleNamespace
 from review_contract import validate_report
 from review_delivery import inspect_delivery, preserve_review_content
 
@@ -18,7 +24,22 @@ def material_reader(skill):
 
 
 def dump(path,data):
-    path.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+    """原子替换检查点，异常中断时保留上一份可读文件。"""
+    temporary = path.with_name(path.name + '.tmp')
+    temporary.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+    temporary.replace(path)
+
+
+def empty_report(description=None, component=None):
+    report = {'schema_version': '1.0', 'status': 'partial',
+              **{name: [] for name in ('differences', 'pending', 'exclusions', 'attachment_mapping', 'coverage')}}
+    if description:
+        report['coverage'].append({'component': component, 'description': description})
+    return report
+
+
+def safe_stack(error):
+    return '>'.join(f'{Path(f.filename).name}:{f.lineno}:{f.name}' for f in traceback.extract_tb(error.__traceback__)[-6:])
 
 
 def source_hash(source):
@@ -28,14 +49,17 @@ def source_hash(source):
     return json.loads(meta.read_text(encoding='utf-8-sig')).get('source_sha256')
 
 
-def validate_packages(args):
+def validate_packages(args, require_confirmed=True):
     """绑定双方原件、范围及MD摘要，禁止读取合同侧或探查目录来冒充模板。"""
     module=material_reader(args.skill);indices={}
     for role,source in (('template',args.template),('contract',args.contract)):
-        folder=args.out/'materials'/role
+        state_path = args.out/'materials-state.json'
+        state = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}
+        declared_path = state.get(role, {}).get('path') if isinstance(state.get(role), dict) else None
+        folder = args.out / (declared_path or ('materials/' + role))
         index=module.verify(folder)
         expected=source_hash(source)
-        if not expected or not index['confirmed'] or index.get('source_sha256') != expected:
+        if not expected or (require_confirmed and not index['confirmed']) or index.get('source_sha256') != expected:
             raise ValueError('阅读材料未确认范围或未绑定正确原件')
         if source.is_file() and source.suffix.lower()=='.doc':
             from word_source import verify_conversion
@@ -44,10 +68,89 @@ def validate_packages(args):
     return module,indices
 
 
-def validate_reverse(out, module, indices, before, after):
+def recover_materials(args, log):
+    """复用同源已核验材料，目录失败时从同源提取恢复；范围冲突不会变成已确认。"""
+    module = material_reader(args.skill)
+    state, indices = {}, {}
+    try:
+        declared = json.loads((args.out/'material-inputs.json').read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        declared = {}
+    for role, source in (('template', args.template), ('contract', args.contract)):
+        try:
+            expected = source_hash(source)
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+            expected = None
+        target = args.out/'materials'/role
+        entry = {'mode': 'unavailable', 'path': None}
+        try:
+            index = module.verify(target)
+            if not expected or index.get('source_sha256') != expected:
+                raise ValueError('原件不匹配')
+            if source.suffix.lower() == '.doc':
+                from word_source import verify_conversion
+                verify_conversion(source, target/'raw/extraction.json', args.skill)
+        except (OSError, ValueError, KeyError, TypeError):
+            candidates = []
+            # 以模型明确登记的提取目录优先；登记失效时只扫描本轮同源证据。
+            requested = declared.get(role, {})
+            if isinstance(requested, dict) and requested.get('extraction'):
+                candidates.append(Path(requested['extraction']))
+            if source.is_dir():
+                candidates.append(source)
+            candidates.extend(p.parent for p in sorted(args.out.rglob('extraction.json'))
+                              if 'confirmed-evidence' not in p.parts and '.filter_evidence' not in p.parts)
+            index = None
+            for candidate in dict.fromkeys(candidates):
+                try:
+                    meta, blocks = module.blocks_from(candidate)
+                    if not expected or meta.get('source_sha256') != expected:
+                        continue
+                    if source.suffix.lower() == '.doc':
+                        from word_source import verify_conversion
+                        verify_conversion(source, candidate/'extraction.json', args.skill)
+                    # 范围声明仍由Agent提供，程序只验证这些块确实来自本轮该侧。
+                    scopes = [args.out/'scopes'/f'{role}.json', args.out/f'drafts-{role}-scope.json',
+                              args.out/'drafts'/f'{role}-scope.json']
+                    if isinstance(requested, dict) and requested.get('scope'):
+                        scopes.insert(0, Path(requested['scope']))
+                    scope_path = next((p for p in scopes if p.is_file()), None)
+                    if scope_path:
+                        statement = json.loads(scope_path.read_text(encoding='utf-8-sig'))
+                        block_ids = {b['id'] for b in blocks}
+                        if any(n.get('start') not in block_ids or n.get('end') not in block_ids for n in statement.get('nodes', [])):
+                            scope_path = None
+                    target = args.out/'materials-recovered'/role
+                    count = 1
+                    while target.exists():
+                        target = args.out/'materials-recovered'/f'{role}-{count}'
+                        count += 1
+                    module.build(candidate, target, scope_path)
+                    index = module.verify(target)
+                    break
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue
+        if index is not None:
+            mode = 'confirmed' if index['confirmed'] else 'fulltext'
+            entry = {'mode': mode, 'path': target.relative_to(args.out).as_posix()}
+            indices[role] = index
+        else:
+            indices[role] = {'confirmed': False, 'nodes': [], 'unavailable': [], 'blocks': [],
+                             'extraction_status': 'unavailable'}
+        state[role] = entry
+        log(2, '该侧阅读材料已核验，按可用范围继续' if entry['path'] else '该侧无可信提取正文，记录缺口并保留另一侧结果',
+            'structured.materials_available', 'INFO' if entry['mode']=='confirmed' else 'WARN', role=role,
+            mode=entry['mode'], nodes=len(indices[role]['nodes']))
+    dump(args.out/'materials-state.json', state)
+    return module, indices
+
+
+def validate_reverse(out, module, indices, before, after, checks_rows=None):
     """新增/删除必须留下真实检索回执；不把字符串命中自动判为同一条款。"""
-    checks=json.loads((out/'reverse_checks.json').read_text(encoding='utf-8-sig'))
-    rows=checks.get('checks')
+    rows = checks_rows
+    if rows is None:
+        checks=json.loads((out/'reverse_checks.json').read_text(encoding='utf-8-sig'))
+        rows=checks.get('checks')
     if not isinstance(rows,list):raise ValueError('反向核查记录缺失')
     by_id={x.get('id'):x for x in rows}
     if len(by_id)!=len(rows):raise ValueError('反向核查编号重复')
@@ -68,100 +171,332 @@ def validate_reverse(out, module, indices, before, after):
         elif check.get('decision') not in ('withdrawn','unresolved'):
             raise ValueError('撤回或未解决的原候选缺少记录')
         for receipt in check['searches']:
-            if receipt.get('component')!=component or receipt != module.search(out/'materials'/side,receipt.get('query',''),component):
+            state_path = out/'materials-state.json'
+            state = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}
+            declared_path = state.get(side, {}).get('path') if isinstance(state.get(side), dict) else None
+            folder = out / (declared_path or ('materials/' + side))
+            if receipt.get('component')!=component or receipt != module.search(folder,receipt.get('query',''),component):
                 raise ValueError('反向检索回执与实际材料不符')
 
 
-async def _review(invoke, task, args, log, repair=None):
-    """先确认独立目录，再逐组成审查，最后以反向检索审定新增删除；失败不重跑原审查。"""
-    out=args.out;script=(args.skill/'scripts/review_materials.py').resolve()
-    workflow={'status':'started','stages':[],'semantic_accuracy_verified':False}
-    dump(out/'structured-run.json',workflow)
-    async def load_report(path):
-        """阶段格式错误仅尝试修复既有结构，不重新启动审查或读取原件。"""
-        state,report=inspect_delivery(path)
-        if state=='valid':return report
-        if state!='invalid_schema' or repair is None:raise ValueError('阶段报告缺失、不可读或结构无效')
-        original=json.loads(path.read_text(encoding='utf-8-sig'))
-        path.with_name('comparison.format-original.json').write_bytes(path.read_bytes())
-        for attempt in range(1,3):
-            try:validate_report(original)
-            except ValueError as error:hint=str(error)
-            log(2,'仅修复阶段报告格式，不重审内容','format_repair.requested',attempt=attempt)
-            fixed=await repair(original,hint)
-            try:
-                validate_report(fixed);preserve_review_content(original,fixed)
-                dump(path,fixed);return fixed
-            except ValueError:
-                dump(path.with_name(f'format-repair-rejected-{attempt}.json'),fixed)
-        raise ValueError('阶段格式修复未通过，保留原报告')
-    async def stage(name,message):
-        log(2,'开始结构化审查阶段','structured.stage_started',stage=name)
-        workflow['active_stage']=name;dump(out/'structured-run.json',workflow)
-        try:
-            response=await invoke(message)
-            dump(out/('stage-'+name+'-response.json'),response.to_dict())
-            workflow['stages'].append(name);dump(out/'structured-run.json',workflow)
-            log(2,'该阶段模型已返回，继续核验产物','structured.stage_returned',stage=name)
-            return response
-        except BaseException:
-            workflow['status']='interrupted';dump(out/'structured-run.json',workflow)
-            log(2,'结构化审查阶段中断，已写文件保留','structured.stage_interrupted','ERROR',stage=name)
-            raise
+def normalize_attachments(report, module, indices):
+    """按明确附件类型修正组成；仅合并同源同锚点的重复记录，不做语义配对。"""
+    result = deepcopy(report)
+    audit, groups = [], {}
+    for row in result['differences']:
+        kind = row['kind']
+        if not kind.startswith('attachment_'):
+            continue
+        if row['component'] != '附件':
+            audit.append({'action': 'attachment_component', 'id': row['id'], 'original': deepcopy(row)})
+            row['component'] = '附件'
+        side = 'contract' if kind == 'attachment_added' else 'template'
+        block = row[side+'_location'].get('block')
+        index = indices[side]
+        allowed = {b for n in index['nodes'] if n['component']=='附件' for b in n['block_ids']}
+        if not block or block not in allowed:
+            continue
+        key = (kind, side, block)
+        if kind == 'attachment_field_changed':
+            other = row['contract_location'].get('block')
+            if not other:
+                continue
+            key += (other, module.plain(row['template_quote']), module.plain(row['contract_quote']))
+        groups.setdefault(key, []).append(row)
+    remove = set()
+    for rows in groups.values():
+        if len(rows) < 2:
+            continue
+        # 专门附件阶段记录优先，其他记录完整保存在审计中。
+        keep = next((r for r in rows if r['id'].startswith('attachments-')), rows[0])
+        for row in rows:
+            if row is keep:
+                continue
+            remove.add(row['id'])
+            audit.append({'action': 'duplicate_attachment', 'id': row['id'], 'kept': keep['id'], 'original': row})
+    result['differences'] = [r for r in result['differences'] if r['id'] not in remove]
+    return result, audit
 
-    instructions=f'''{task}
-本次先整理阅读材料，暂不提交最终差异。用原生工具执行包内脚本 {script}。
-先以 --extraction 提取目录 --out 新候选目录 生成全文.md、目录.json候选；模板和合同各自生成，不强制配对。
-核对原件目录及正文首尾后分别写scope JSON：{{"confirmed":true,"nodes":[{{"id":"agreement01","title":"原实际标题","component":"协议书","status":"正文已提取","start":"B000001","end":"B000020","expected_pages":[96,97,98]}}],"unavailable":[{{"component":"通用条款","status":"原件未附","reason":"原件核查依据"}}]}}。
-以上仅示例，不可照抄页号或块号。四个组成必须分别有节点或缺口。PDF节点声明已核实的物理页范围；缺页先补取，无法补齐必须标提取不完整。通用和专用按实际小节建立连续叶子节点，保留level和original_number，不建立重叠的父范围。附件每份独立节点，即使只有标题也保留；协议书全文单列，不重复计附件。
-用 --scope 范围JSON 重新从同一原提取目录整理到 {out/'materials/template'} 和 {out/'materials/contract'}（新目录）。这些目录必须有已确认的目录.json。
-MD保留PDF物理页注解、Word段落及表格位置、全文行号；后续只需读这些MD及证据即可检索定位。正文不改写，非合同章节不能纳入范围。
-回复前回读两个目录与全文，确认生成成功。'''
-    await stage('prepare',instructions)
-    module,indices=validate_packages(args)
-    log(2,'双方阅读目录、来源和已声明页范围核验通过','structured.materials_validated',template_nodes=len(indices['template']['nodes']),contract_nodes=len(indices['contract']['nodes']))
-    reports=[];parts=out/'review_sections';parts.mkdir()
-    for key,component in PARTS:
-        folder=parts/key;folder.mkdir()
-        message=f'''本阶段只审查{component}，双方材料在{out/'materials'}，先读各自目录.md，再按目录读取该组成所有节点正文；自主确认对应关系。
-协议书须全文审查，并回读协议书重点.md中的短说明、固定字段、清单项及前后文，不能因填写值跳过周围固定文字。
-附件逐份核清单，每份少量内容或仅标题也单列，表格只比较字段名，非表格正文仅用于确认身份；保留原页号及MD行号。
-未附正文或范围缺口写coverage，不虚构新增删除；遵守Skill全部填写及编号排除规则。
-写出符合既定1.0结构的{folder/'comparison.json'}，五个数组均保留，differences只允许component={component}；编号以{key}-开头。
-coverage至少一条明确component={component}，说明双方节点、范围和已完成/缺口。不要写总报告，完成后回读文件。'''
-        await stage(key,message)
-        part=await load_report(folder/'comparison.json')
-        if any(x['component']!=component for x in part['differences']) or not any(x.get('component')==component for x in part['coverage']):raise ValueError('阶段报告混入其他组成或缺少覆盖说明')
-        reports.append(part)
-    merged={'schema_version':'1.0','status':'partial' if any(p['status']=='partial' for p in reports) or any(x.get('extraction_status')!='complete' or x['unavailable'] or any(n['status']!='正文已提取' for n in x['nodes']) for x in indices.values()) else 'complete'}
-    for name in ('differences','pending','exclusions','attachment_mapping','coverage'):merged[name]=[x for p in reports for x in p[name]]
-    validate_report(merged);dump(out/'comparison.before_reverse.json',merged);dump(out/'comparison.json',merged)
-    candidates=[x['id'] for x in merged['differences'] if x['kind'] in REVERSE_KINDS]
-    response=await stage('reverse',f'''四部分报告已按原记录合并为{out/'comparison.json'}。现在只回查新增、删除及附件增减候选，其他结论保留。需核查编号：{json.dumps(candidates)}。
-新增检索模板侧；删除检索合同侧。用 {script} --package 对方materials目录 --component 对应组成 --search 原句或关键片段 --result 新回执JSON文件，再用原生文件工具读取回执；查询及证据不输出控制台。
-在对方该组成完整范围反向检索、回读命中MD行号及上下文，检查改号、移位、同格换行。命中不自动等同同一条款，零命中也不证明不存在；须核实范围完整和语义对应。
-范围未读齐不能给确定增删，改为具体coverage/pending缺口；原文已存在则撤回误报，在exclusions或映射记录依据。
-保存reverse_checks.json，结构{{"checks":[{{"id":"原候选编号","side":"template或contract","component":"对应组成","searched_nodes":["该侧组成全部节点id"],"decision":"confirmed或withdrawn或unresolved","reason":"回读上下文依据","searches":[原脚本返回的完整JSON回执]}}]}}。
-每个原增删候选及最终新增增删候选均须一条记录，保留真实回执，不编造命中。反向阶段不得创建无核查记录的新候选。
-最后保存最终comparison.json并回读校验，其他组成及记录不能遗漏。''')
-    final=await load_report(out/'comparison.json')
-    module,indices=validate_packages(args);validate_reverse(out,module,indices,merged,final)
-    if merged['status']=='partial' and final['status']=='complete':raise ValueError('原材料缺口未经补齐不能升级完整状态')
-    workflow.update(status='completed',active_stage=None);dump(out/'structured-run.json',workflow)
-    log(2,'分组成报告与新增删除检索证据已核验，语义准确性仍需复核','structured.completed',differences=len(final['differences']))
+
+def reconcile_reverse(out, module, indices, before, after):
+    """逐条核验增删，无法证实的条目转待核，其余差异继续交付。"""
+    result, audit = normalize_attachments(after, module, indices)
+    baseline, baseline_audit = normalize_attachments(before, module, indices)
+    audit.extend(baseline_audit)
+    try:
+        checks = json.loads((out/'reverse_checks.json').read_text(encoding='utf-8-sig'))
+        rows = checks['checks']
+        if not isinstance(rows, list):
+            rows = []
+    except (OSError, ValueError, KeyError, TypeError):
+        rows = []
+    originals = {r['id']: r for r in baseline['differences']}
+    finals = {r['id']: r for r in result['differences']}
+    for ident, record in {**originals, **finals}.items():
+        if record['kind'] not in REVERSE_KINDS:
+            # 反向阶段意外漏写固定差异时，恢复检查点，防止文件覆盖丢失已完成成果。
+            if ident not in finals and not any(r.get('id')==ident for r in result['pending']+result['exclusions']):
+                result['differences'].append(record)
+                audit.append({'action': 'restore_checkpoint_record', 'id': ident})
+            continue
+        matching = [r for r in rows if isinstance(r, dict) and r.get('id')==ident]
+        if len(matching) != 1:
+            reason = '反向核查回执缺失或编号重复'
+        else:
+            try:
+                # 严格核验器只接收当前条目，异常不会扩散到其他条目。
+                single_before = empty_report()
+                single_after = empty_report()
+                single_before['differences'] = [record]
+                single_after['differences'] = [record] if ident in finals else []
+                validate_reverse(out, module, indices, single_before, single_after, matching)
+                continue
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                reason = '反向核查的方向、范围、回执或完整性未通过核验'
+        result['differences'] = [r for r in result['differences'] if r['id'] != ident]
+        if not any(r['id']==ident for r in result['pending']):
+            result['pending'].append({**record, 'description': reason+'。原候选结论见original_difference。',
+                                      'original_difference': record})
+        audit.append({'action': 'reverse_to_pending', 'id': ident, 'reason': reason})
+        result['status'] = 'partial'
+    validate_report(result)
+    return result, audit
+
+
+def salvage_report(path, component):
+    """保留阶段中结构完整的独立记录，损坏记录留原件并转待核。"""
+    try:
+        original = json.loads(path.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        return empty_report('本阶段未交付可读报告，原文件与阶段回复已保留，尚未完成核查。', component)
+    result = empty_report('阶段报告结构未通过，已保留可核验记录，其余记录待核。', component)
+    seen = set()
+    for name in ('differences', 'pending', 'exclusions', 'attachment_mapping', 'coverage'):
+        rows = original.get(name, []) if isinstance(original, dict) else []
+        if not isinstance(rows, list):
+            continue
+        for number, row in enumerate(rows, 1):
+            test = empty_report()
+            test[name] = [row]
+            try:
+                validate_report(test)
+                if name in ('differences', 'pending'):
+                    if row['id'] in seen:
+                        raise ValueError('编号重复')
+                    seen.add(row['id'])
+                result[name].append(row)
+            except (ValueError, TypeError):
+                ident = f'recovered-{name}-{number}'
+                while ident in seen:
+                    ident += '-r'
+                seen.add(ident)
+                result['pending'].append({'id': ident, 'description': '阶段记录格式不完整，需核对原始记录。', 'original_record': row})
+    return result
+
+
+def merge_reports(reports, indices, module, incomplete=()):
+    """合并已写报告并保存未执行范围；编号冲突仅重编号并记录来源。"""
+    merged = empty_report()
+    merged['status'] = 'complete'
+    seen = set()
+    for key, report in reports.items():
+        for name in ('differences', 'pending', 'exclusions', 'attachment_mapping', 'coverage'):
+            for original in report[name]:
+                row = deepcopy(original)
+                if name in ('differences', 'pending'):
+                    ident = row['id']
+                    if ident in seen:
+                        row['original_id'] = ident
+                        ident = key+'-'+ident
+                        while ident in seen:
+                            ident += '-r'
+                        row['id'] = ident
+                    seen.add(ident)
+                merged[name].append(row)
+        if report['status'] == 'partial':
+            merged['status'] = 'partial'
+    for component in incomplete:
+        merged['coverage'].append({'component': component, 'description': '该组成尚未完成审查，当前结果仅覆盖已交付部分。'})
+    if incomplete or any(not x.get('confirmed') or x.get('extraction_status')!='complete' or x['unavailable'] or
+                         any(n['status']!='正文已提取' for n in x['nodes']) for x in indices.values()):
+        merged['status'] = 'partial'
+    result, audit = normalize_attachments(merged, module, indices)
+    validate_report(result)
+    return result, audit
+
+
+async def _review(invoke, task, args, log, repair=None):
+    """逐阶段持久化成果；目录、记录和局部阶段错误转为明确缺口后继续。"""
+    out = args.out
+    script = (args.skill/'scripts/review_materials.py').resolve()
+    began = monotonic()
+    workflow = {'status': 'started', 'stages': [], 'stage_details': [], 'semantic_accuracy_verified': False,
+                'started_at': datetime.now(timezone.utc).isoformat()}
+    dump(out/'structured-run.json', workflow)
+    response = SimpleNamespace(to_dict=lambda: {'role': 'assistant', 'content': []})
+    reports = {}
+    module = material_reader(args.skill)
+    indices = {role: {'confirmed': False, 'nodes': [], 'unavailable': [], 'extraction_status': 'unavailable'}
+               for role in ('template', 'contract')}
+
+    def checkpoint():
+        unfinished = [component for key, component in PARTS if key not in reports]
+        merged, audit = merge_reports(reports, indices, module, unfinished)
+        dump(out/'comparison.json', merged)
+        dump(out/'structure_adjustments.json', audit)
+        workflow['elapsed_ms'] = int((monotonic()-began)*1000)
+        dump(out/'structured-run.json', workflow)
+        return merged
+
+    async def stage(name, message):
+        nonlocal response
+        started = monotonic()
+        detail = {'stage': name, 'started_at': datetime.now(timezone.utc).isoformat(), 'status': 'started'}
+        workflow['active_stage'] = name
+        workflow['stage_details'].append(detail)
+        dump(out/'structured-run.json', workflow)
+        log(2, '开始结构化审查阶段', 'structured.stage_started', stage=name)
+        try:
+            response = await invoke(message)
+            dump(out/('stage-'+name+'-response.json'), response.to_dict())
+            workflow['stages'].append(name)
+            detail['status'] = 'returned'
+            return True
+        except asyncio.CancelledError:
+            detail['status'] = 'cancelled'
+            raise
+        except Exception as error:
+            detail.update(status='degraded', error_type=type(error).__name__, safe_stack=safe_stack(error))
+            log(2, '本阶段调用未完成，保留已写记录并继续可处理部分', 'structured.stage_degraded', 'WARN',
+                stage=name, error_type=type(error).__name__, safe_stack=safe_stack(error))
+            return False
+        finally:
+            detail['stage_elapsed_ms'] = int((monotonic()-started)*1000)
+            detail['finished_at'] = datetime.now(timezone.utc).isoformat()
+            dump(out/'structured-run.json', workflow)
+            log(2, '本阶段调用结束，耗时和状态已保存', 'structured.stage_finished', stage=name,
+                status=detail['status'], stage_elapsed_ms=detail['stage_elapsed_ms'])
+
+    async def load_report(path, component):
+        state, report = inspect_delivery(path)
+        if state == 'valid':
+            return report
+        if path.is_file():
+            path.with_name('comparison.format-original.json').write_bytes(path.read_bytes())
+        # 有可解析原报告才做无工具格式修复，局部格式失败不会触发全文重审。
+        if state == 'invalid_schema' and repair is not None and not getattr(args, '_review_budget_exhausted', False):
+            original = json.loads(path.read_text(encoding='utf-8-sig'))
+            for attempt in range(1, 3):
+                try:
+                    validate_report(original)
+                except ValueError as error:
+                    hint = str(error)
+                try:
+                    fixed = await repair(original, hint)
+                    dump(path.with_name(f'format-repair-candidate-{attempt}.json'), fixed)
+                    validate_report(fixed)
+                    preserve_review_content(original, fixed)
+                    dump(path, fixed)
+                    return fixed
+                except Exception as error:
+                    log(2, '格式修复未通过，保留候选并尝试交付可读记录', 'structured.format_degraded', 'WARN',
+                        error_type=type(error).__name__, attempt=attempt)
+                    if getattr(args, '_review_budget_exhausted', False):
+                        break
+        log(2, '本阶段报告未完整交付，按实际可读记录降级保存', 'structured.report_degraded', 'WARN', delivery_state=state)
+        return salvage_report(path, component)
+
+    checkpoint()
+    # 准备阶段只登记阅读材料，防止继承完整比对任务后提前审查一遍。
+    instructions = f'''本次任务的路径信息如下。当前只完成材料准备，结束后宿主安排比较阶段。
+{task}
+本阶段唯一交付是双方阅读材料和material-inputs.json，先读Skill。
+用 {script} --extraction 提取目录 --out 新候选目录，保留正文、表格、下划线、PDF物理页和MD行号。
+优先复用本次输出内摘要已核验的提取结果。需重新提取时先确认合同模板范围，限定实际章节页。
+在 {out/'material-inputs.json'} 尽早登记 {{"template":{{"extraction":"提取目录绝对路径","scope":"范围JSON绝对路径"}},"contract":{{"extraction":"提取目录绝对路径","scope":"范围JSON绝对路径"}}}}，随后分侧补齐。
+范围JSON写在 {out/'scopes/template.json'} 和 {out/'scopes/contract.json'}，结构{{"confirmed":true,"nodes":[{{"id":"唯一id","title":"实际标题","component":"协议书/通用条款/专用条款/附件","status":"正文已提取/仅标题/仅引用/提取不完整","start":"B000001","end":"B000020","expected_pages":[实际物理页]}}],"unavailable":[{{"component":"通用条款","status":"原件未附","reason":"实际依据"}}]}}。
+先用四组成粗目录，附件逐份列出。细分小节是可选导航，不为细目录反复重试。父子重叠由脚本拆分，跨组成未清时保留候选全文和缺口。
+用 --scope 范围JSON --extraction 原提取目录 --out {out/'materials/template'} 或 {out/'materials/contract'}。
+目录无法确认时直接提交已提取正文与候选位置。准备阶段不比较差异、不写comparison.json、不通读另一侧全部正文来提前审查。完成登记后结束。'''
+    await stage('prepare', instructions)
+    module, indices = recover_materials(args, log)
+    checkpoint()
+    parts = out/'review_sections'
+    parts.mkdir(exist_ok=True)
+    state = json.loads((out/'materials-state.json').read_text(encoding='utf-8'))
+    for key, component in PARTS:
+        folder = parts/key
+        folder.mkdir(exist_ok=True)
+        absent = any(x['confirmed'] and not any(n['component']==component for n in x['nodes']) and
+                     any(n['component']==component and n['status'] in ('原件未附','仅引用') for n in x['unavailable'])
+                     for x in indices.values())
+        if absent or getattr(args, '_review_budget_exhausted', False):
+            reason = ('一侧该组成已核实未附正文，按目录记录覆盖缺口。' if absent else
+                      '模型总轮数已用完，本组成尚未审查。')
+            reports[key] = empty_report(reason, component)
+            reports[key]['coverage'][0]['source_scope'] = {role: x['unavailable'] for role, x in indices.items()}
+            log(2, '按已知材料缺口保存本组成状态，继续后续组成', 'structured.stage_skipped', component=component,
+                reason_code='body_unavailable' if absent else 'budget_exhausted')
+        else:
+            message = f'''本阶段只审查{component}。阅读材料路径和模式见 {out/'materials-state.json'}。
+先读各侧目录，再读该组成正文。若某侧目录路径为空，直接使用任务中的原件路径和Skill工具补读该侧，不因目录缺失停止整组。confirmed=false时从全文.md、候选标题和原页号自主查找该组成，记录归属缺口。
+协议书完整核查并回读重点清单。协议书只比较引用文字，整份附件增减与附件表格字段交给附件阶段。
+附件逐份核清单，表格仅比较字段名。通用条款已核实未附正文时记录覆盖缺口后结束该组成。
+先应用模板下划线和语义填写排除，再比固定内容。纯全半角、无影响的纯编号、同格换行均忽略。
+新增删除留给反向阶段核实。写 {folder/'comparison.json'}，用1.0五数组，本阶段id以{key}-开头。
+coverage声明component={component}，记录范围、已核实部分及缺口。及时保存，完成后回读。'''
+            await stage(key, message)
+            reports[key] = await load_report(folder/'comparison.json', component)
+            if not any(r.get('component')==component for r in reports[key]['coverage']):
+                reports[key]['status'] = 'partial'
+                reports[key]['coverage'].append({'component': component, 'description': '阶段覆盖说明不完整，保留已有候选。'})
+        dump(folder/'comparison.accepted.json', reports[key])
+        checkpoint()
+    merged = checkpoint()
+    dump(out/'comparison.before_reverse.json', merged)
+    candidates = [r['id'] for r in merged['differences'] if r['kind'] in REVERSE_KINDS]
+    if candidates and not getattr(args, '_review_budget_exhausted', False):
+        await stage('reverse', f'''候选在 {out/'comparison.json'}，只核查增删候选 {json.dumps(candidates)}。
+双方实际材料路径见materials-state.json。新增查模板，删除查合同，附件增减查附件范围。
+用 {script} --package 对方材料路径 --component 对应组成 --search 原句或片段 --result 新回执文件检索，并回读MD上下文。
+同一查询和范围可复用真实回执。零命中需结合范围完整性。未确认范围时只将该条转pending，其他固定差异保留。
+保存 {out/'reverse_checks.json'}，结构{{"checks":[{{"id":"候选id","side":"template或contract","component":"对应组成","searched_nodes":["对方组成全部节点id"],"decision":"confirmed/withdrawn/unresolved","reason":"核查依据","searches":[脚本完整回执]}}]}}。
+更新comparison.json，撤回误报留exclusions，其他记录保留。结束后回读。''')
+    final = await load_report(out/'comparison.json', None)
+    final, audit = reconcile_reverse(out, module, indices, merged, final)
+    if merged['status']=='partial' or any(d['status']!='returned' for d in workflow['stage_details']):
+        final['status'] = 'partial'
+    dump(out/'reverse_validation.json', audit)
+    dump(out/'comparison.json', final)
+    workflow.update(status='partial' if final['status']=='partial' else 'completed', active_stage=None,
+                    elapsed_ms=int((monotonic()-began)*1000), finished_at=datetime.now(timezone.utc).isoformat())
+    dump(out/'structured-run.json', workflow)
+    log(2, '已保存可交付结果，未完成范围和待核项见报告', 'structured.completed', report_status=final['status'],
+        differences=len(final['differences']), pending=len(final['pending']), review_elapsed_ms=workflow['elapsed_ms'])
     return response
 
 
 async def review(invoke, task, args, log, repair=None):
-    """记录验证失败与取消的停止阶段，保留全部中间产物，不吞掉原始异常。"""
+    """保留取消、超时和意外异常发生前的检查点。"""
     try:
-        return await _review(invoke,task,args,log,repair)
+        return await _review(invoke, task, args, log, repair)
     except BaseException as error:
-        import asyncio
-        path=args.out/'structured-run.json'
-        state=json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
-        cancelled=isinstance(error,asyncio.CancelledError)
-        state.update(status='cancelled' if cancelled else 'failed',error_type=type(error).__name__)
-        dump(path,state)
-        log(2,'结构化流程已中断，按当前阶段检查材料或交付证据','structured.cancelled' if cancelled else 'structured.failed','WARN' if cancelled else 'ERROR',stage=state.get('active_stage','unknown'),error_type=type(error).__name__)
+        path = args.out/'structured-run.json'
+        state = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+        cancelled = isinstance(error, asyncio.CancelledError)
+        state.update(status='cancelled' if cancelled else 'failed', error_type=type(error).__name__)
+        dump(path, state)
+        report_path = args.out/'comparison.json'
+        status, report = inspect_delivery(report_path)
+        if status == 'valid':
+            report['status'] = 'partial'
+            report['coverage'].append({'description': '流程中断，当前仅含中断前已交付记录。', 'stage': state.get('active_stage')})
+            for row in report['differences'][:]:
+                if row['kind'] in REVERSE_KINDS:
+                    report['differences'].remove(row)
+                    report['pending'].append({**row, 'description': '流程中断，新增删除尚未完成反向核查。', 'original_difference': row})
+            dump(report_path, report)
+        log(2, '流程中断，已保存部分报告和停止阶段', 'structured.cancelled' if cancelled else 'structured.failed',
+            'WARN' if cancelled else 'ERROR', stage=state.get('active_stage', 'unknown'),
+            error_type=type(error).__name__, safe_stack=safe_stack(error))
         raise

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from structured_workflow import material_reader,review,validate_packages
+from structured_workflow import material_reader,review,validate_packages,reconcile_reverse
 from fill_filter import discover_evidence,filter_report
 from test_fill_filter import report,write_contract
 
@@ -171,13 +171,97 @@ class WorkflowTests(unittest.TestCase):
                     write_json(out/'reverse_checks.json',{'checks':[{'id':'agreement-D1','side':'template','component':'协议书','searched_nodes':['part2'],'decision':'confirmed','reason':'完整回读对应节点后核定','searches':[receipt]}]})
                 return Response()
             async def run():return await review(invoke,'task',args,lambda *a,**k:logs.append((a,k)))
-            if bad_receipt or partial:
-                with self.assertRaisesRegex(ValueError,'回执' if bad_receipt else '范围不完整'):asyncio.run(run())
-                self.assertEqual(json.loads((out/'structured-run.json').read_text(encoding='utf-8'))['status'],'failed')
-            else:
-                asyncio.run(run());self.assertEqual(len(calls),6)
-                self.assertEqual(json.loads((out/'structured-run.json').read_text(encoding='utf-8'))['status'],'completed')
-                validate_packages(args)
+            asyncio.run(run())
+            self.assertEqual(len(calls),6)
+            final=json.loads((out/'comparison.json').read_text(encoding='utf-8'))
+            self.assertEqual(len(final['differences']),0 if bad_receipt or partial else 1)
+            self.assertEqual(len(final['pending']),1 if bad_receipt or partial else 0)
+            state=json.loads((out/'structured-run.json').read_text(encoding='utf-8'))
+            self.assertEqual(state['status'],'partial')
+            self.assertTrue(all('stage_elapsed_ms' in d for d in state['stage_details']))
+            validate_packages(args)
+
+    def test_attachment_reverse_receipt_component_mismatch_is_local_pending(self):
+        module = material_reader(SKILL)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, template_extract = pdf_fixture(root, 'template')
+            _, contract_extract = pdf_fixture(root, 'contract')
+            template_scope = root / 'template-scope.json'
+            contract_scope = root / 'contract-scope.json'
+            write_json(template_scope, scope_for(module, template_extract))
+            write_json(contract_scope, scope_for(module, contract_extract))
+            out = root / 'out'; out.mkdir()
+            module.build(template_extract, out / 'materials' / 'template', template_scope)
+            module.build(contract_extract, out / 'materials' / 'contract', contract_scope)
+            write_json(out / 'materials-state.json', {
+                'template': {'mode': 'confirmed', 'path': 'materials/template'},
+                'contract': {'mode': 'confirmed', 'path': 'materials/contract'},
+            })
+            template_block = module.verify(out / 'materials' / 'template')['nodes'][-1]['block_ids'][0]
+            row = {
+                'id': 'attachments-M1', 'component': '协议书', 'kind': 'attachment_missing',
+                'clause': '附件二', 'description': '附件候选',
+                'template_location': {'block': template_block, 'page': 5},
+                'contract_location': {'absence_evidence': '合同附件范围'},
+                'template_quote': '附件二：材料表', 'contract_quote': '',
+            }
+            before = {'schema_version': '1.0', 'status': 'complete', 'differences': [row],
+                      'pending': [], 'exclusions': [], 'attachment_mapping': [], 'coverage': []}
+            after = deepcopy(before)
+            write_json(out / 'reverse_checks.json', {'checks': [{
+                'id': row['id'], 'side': 'contract', 'component': '协议书',
+                'searched_nodes': ['part2'], 'decision': 'confirmed', 'reason': '模型误把附件回执归入协议书',
+                'searches': [],
+            }]})
+            result, audit = reconcile_reverse(out, module, {
+                'template': module.verify(out / 'materials' / 'template'),
+                'contract': module.verify(out / 'materials' / 'contract'),
+            }, before, after)
+            self.assertEqual(result['status'], 'partial')
+            self.assertEqual(result['differences'], [])
+            self.assertEqual(result['pending'][0]['id'], row['id'])
+            self.assertTrue(any(x['action'] == 'reverse_to_pending' for x in audit))
+
+    def test_missing_material_directories_still_runs_component_stages(self):
+        module = material_reader(SKILL)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            template, _ = pdf_fixture(root, 'template')
+            contract, _ = pdf_fixture(root, 'contract')
+            out = root / 'out'; out.mkdir()
+            args = SimpleNamespace(template=template, contract=contract, out=out, skill=SKILL)
+            calls = []
+
+            class Response:
+                def to_dict(self):
+                    return {'content': 'completed'}
+
+            async def invoke(message):
+                calls.append(message)
+                if len(calls) >= 2:
+                    component = [('协议书'), ('通用条款'), ('专用条款'), ('附件')][len(calls) - 2]
+                    key = ['agreement', 'general', 'special', 'attachments'][len(calls) - 2]
+                    folder = out / 'review_sections' / key
+                    folder.mkdir(parents=True, exist_ok=True)
+                    write_json(folder / 'comparison.json', {
+                        'schema_version': '1.0', 'status': 'complete', 'differences': [],
+                        'pending': [], 'exclusions': [], 'attachment_mapping': [],
+                        'coverage': [{'component': component, 'description': '阶段完成'}],
+                    })
+                return Response()
+
+            async def run():
+                return await review(invoke, 'task', args, lambda *a, **k: None)
+
+            asyncio.run(run())
+            self.assertEqual(len(calls), 5)
+            state = json.loads((out / 'materials-state.json').read_text(encoding='utf-8'))
+            self.assertIsNone(state['template']['path'])
+            self.assertIsNone(state['contract']['path'])
+            final = json.loads((out / 'comparison.json').read_text(encoding='utf-8'))
+            self.assertEqual(final['status'], 'partial')
+            self.assertEqual(len(final['coverage']), 4)
 
     def test_staged_reading_and_reverse_delivery(self):self.exercise()
     def test_fabricated_search_receipt_rejected(self):self.exercise(True)
@@ -204,10 +288,11 @@ class WorkflowTests(unittest.TestCase):
                 max_iters=3,timeout=30,model='fake',base_url='https://example.invalid',structured_review=True,http_transport='async')
             console=io.StringIO()
             with patch.object(autonomous_compare,'get_api_key',return_value='unit-secret'),patch.object(autonomous_compare,'OpenAIChatModel',Model),patch.object(autonomous_compare,'ReActAgent',Agent),contextlib.redirect_stderr(console):
-                self.assertEqual(asyncio.run(autonomous_compare.run(args)),1)
+                self.assertEqual(asyncio.run(autonomous_compare.run(args)),0)
             self.assertEqual(Model.calls,3)
             self.assertIn('review.budget_rejected',console.getvalue());self.assertNotIn('unit-secret',console.getvalue())
-            self.assertEqual(json.loads((args.out/'structured-run.json').read_text(encoding='utf-8'))['status'],'failed')
+            self.assertEqual(json.loads((args.out/'comparison.json').read_text(encoding='utf-8'))['status'],'partial')
+            self.assertEqual(json.loads((args.out/'run.json').read_text(encoding='utf-8'))['delivery_state'],'valid')
 
 
 if __name__=='__main__':unittest.main()

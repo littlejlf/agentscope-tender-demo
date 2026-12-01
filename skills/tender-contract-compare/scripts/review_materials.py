@@ -124,12 +124,86 @@ def validate_scope(scope, blocks, meta):
     return nodes,absent
 
 
+def normalize_scope(scope, blocks, meta):
+    """拆开同组成父子覆盖并保持正文并集；不明确的跨组成归属留给模型。"""
+    from copy import deepcopy
+    result = deepcopy(scope)
+    positions = {b['id']: i for i, b in enumerate(blocks)}
+    nodes = result.get('nodes', [])
+    audit = []
+    intervals = []
+    for node in nodes:
+        a, b = positions[node['start']], positions[node['end']]
+        if a > b:
+            raise MaterialValidationError('目录起止倒置，降级到全文阅读')
+        intervals.append((a, b, node))
+    for i, (a, b, node) in enumerate(intervals):
+        for c, d, other in intervals[:i]:
+            if max(a, c) <= min(b, d) and node['component'] != other['component']:
+                raise MaterialValidationError('跨组成范围冲突，降级到全文阅读')
+    # 范围较小的节点拥有自己的正文，父标题信息仍保存于原范围快照。
+    owners = {}
+    for a, b, node in sorted(intervals, key=lambda x: x[1] - x[0], reverse=True):
+        for i in range(a, b + 1):
+            owners[i] = node
+    normalized = []
+    for a, b, node in intervals:
+        owned = [i for i in range(a, b + 1) if owners[i] is node]
+        groups = []
+        for i in owned:
+            if not groups or groups[-1][-1] + 1 != i:
+                groups.append([])
+            groups[-1].append(i)
+        if len(owned) != b - a + 1:
+            audit.append({'action': 'split_overlap', 'node': node['id']})
+        for number, group in enumerate(groups, 1):
+            item = deepcopy(node)
+            if len(groups) > 1:
+                item['id'] = node['id'][:50] + '-part' + str(number)
+                item['parent_id'] = node['id']
+            item.update(start=blocks[group[0]]['id'], end=blocks[group[-1]]['id'])
+            actual = sorted({blocks[i]['page'] for i in group if 'page' in blocks[i]})
+            if actual and len(owned) != b - a + 1:
+                # 父节点原有缺页仍需显式留痕，不把拆分当成缺页已补齐。
+                missing = set(node.get('expected_pages', [])) - {p['page'] for p in meta['pages']}
+                item['expected_pages'] = sorted(set(actual) | missing)
+            if actual:
+                expected = item.get('expected_pages', actual)
+                item['expected_pages'] = expected
+                if set(expected) != set(actual) or set(actual) != set(range(min(actual), max(actual) + 1)):
+                    item['status'] = '提取不完整'
+                    audit.append({'action': 'retain_page_gap', 'node': item['id']})
+            normalized.append(item)
+    if set(owners) != {i for n in normalized for i in range(positions[n['start']], positions[n['end']] + 1)}:
+        raise MaterialValidationError('整理前后正文覆盖不一致')
+    result['nodes'] = normalized
+    result.setdefault('unavailable', [])
+    declared = {n['component'] for n in normalized} | {n['component'] for n in result['unavailable']}
+    for component in COMPONENTS:
+        if component not in declared:
+            result['unavailable'].append({'component': component, 'status': '未确认', 'reason': '范围尚未登记，需模型核对'})
+            audit.append({'action': 'undeclared_component', 'component': component})
+    return result, audit
+
+
 def build(extraction, out, scope_path=None):
     """生成新目录，索引锚点同时指向MD行号及原页；不覆盖原产物。"""
     if out.exists(): raise FileExistsError('阅读材料目录已存在')
     meta,blocks=blocks_from(extraction)
-    scope=json.loads(scope_path.read_text(encoding='utf-8-sig')) if scope_path else None
-    nodes,unavailable=validate_scope(scope,blocks,meta) if scope else ([],[])
+    scope = None
+    scope_original = None
+    audit = []
+    if scope_path:
+        try:
+            scope_original = json.loads(scope_path.read_text(encoding='utf-8-sig'))
+            scope, audit = normalize_scope(scope_original, blocks, meta)
+            nodes, unavailable = validate_scope(scope, blocks, meta)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            # 正文完整性已在blocks_from核验。目录声明失效时继续交付可阅读正文。
+            scope = None
+            audit = [{'action': 'unconfirmed_fulltext', 'reason': '目录范围无法可靠整理，保留原声明供模型核对'}]
+    if scope is None:
+        nodes, unavailable = [], []
     out.mkdir(parents=True)
     raw=out/'raw';raw.mkdir()
     shutil.copy2(extraction/'extraction.json',raw/'extraction.json')
@@ -165,6 +239,7 @@ def build(extraction, out, scope_path=None):
            'extraction_status':meta.get('status','partial'),'extraction_pending_count':len(meta.get('pending',[])),
            'extraction_sha256':digest(raw/'extraction.json'),'reading_sha256':digest(out/'全文.md'),
            'confirmed':bool(scope),'nodes':nodes,'unavailable':unavailable,'blocks':blocks,
+           'scope_adjustments':audit,
            'heading_candidates':[{'block_id':b['id'],'title':plain(b['text']),'kind':heading(b['text']),'md_lines':b['md_lines'],'page':b.get('page')} for b in blocks if heading(b['text'])]}
     if scope:
         # 最终过滤只绑定已确认的合同节点，探查目录和非合同章节不参与候选选择。
@@ -184,6 +259,8 @@ def build(extraction, out, scope_path=None):
             target=evidence/'extraction.json'
         (evidence/'extraction.json').write_text(json.dumps(derived,ensure_ascii=False,indent=2),encoding='utf-8')
         index.update(filter_evidence_file=target.relative_to(out).as_posix(),filter_evidence_sha256=digest(target),filter_metadata_sha256=digest(evidence/'extraction.json'))
+    if scope_original is not None:
+        (out/'scope.original.json').write_text(json.dumps(scope_original,ensure_ascii=False,indent=2),encoding='utf-8')
     (out/'目录.json').write_text(json.dumps(index,ensure_ascii=False,indent=2),encoding='utf-8')
     navigation=['# 阅读目录','', '已由Agent确认范围' if scope else '范围尚未确认：以下只是标题候选，不能据此认定新增或缺少。','']
     for n in nodes:
@@ -191,6 +268,8 @@ def build(extraction, out, scope_path=None):
     if not scope:
         navigation.extend(f'- {n["block_id"]} 全文.md行{n["md_lines"][0]} PDF页{n["page"]}：{n["title"]}' for n in index['heading_candidates'])
     navigation.extend('- '+n['component']+'：'+n['status']+'；'+n['reason'] for n in unavailable)
+    if audit:
+        navigation.append('\n范围整理记录见目录.json的scope_adjustments和scope.original.json；全文及原页号保留。')
     (out/'目录.md').write_text('\n'.join(navigation),encoding='utf-8')
     return index
 
@@ -256,7 +335,10 @@ def main():
             log('已保存范围内命中位置，结论仍须上下文核对','materials.searched',hits=len(result['hits']))
         else:
             if args.extraction is None or args.out is None: raise MaterialValidationError('缺少材料目录或输出目录')
-            data=build(args.extraction,args.out,args.scope);log('阅读材料与MD页号导航已保存','materials.written',blocks=len(data['blocks']),nodes=len(data['nodes']),confirmed=data['confirmed'])
+            data=build(args.extraction,args.out,args.scope)
+            if data['scope_adjustments']:
+                log('目录已自动整理或降级，按目录状态继续阅读正文','materials.scope_adjusted','WARN',adjustments=len(data['scope_adjustments']),confirmed=data['confirmed'])
+            log('阅读材料与MD页号导航已保存','materials.written',blocks=len(data['blocks']),nodes=len(data['nodes']),confirmed=data['confirmed'])
         return 0
     except Exception as error:
         import traceback

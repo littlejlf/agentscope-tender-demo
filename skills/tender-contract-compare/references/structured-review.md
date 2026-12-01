@@ -80,3 +80,10 @@ reverse_checks.json中每个原增删候选及最终新增增删候选保留：i
 脚本仅用Python标准库，随整个Skill迁移，不依赖AgentScope。AgentScope分阶段入口是宿主示例，不是Skill迁移必需品。迁移宿主须落实同样的范围、分组成及反向核查约定。
 
 materials.received/written/searched为INFO，附trace、耗时及blocks/nodes/confirmed/hits统计；materials.failed为ERROR，附安全文件/行号/函数栈，不输出查询、提示词、正文及完整参数。输出已存在、来源摘要变化、范围缺页、结构不完整或回执路径不可写时停止并保留已有文件；新目录重试，不覆盖原件。
+
+
+## 6. 失败降级与可交付性
+
+结构化宿主按“健壮性”处理局部异常。目录不存在、范围冲突或摘要暂不可用时，先保留不可用状态并继续调用组成阶段，Agent可从原件路径或全文材料补读。父子重叠由脚本拆分，跨组成冲突降级为全文阅读，不能据此确认新增或删除。
+
+每个组成独立保存报告和耗时。单条反向回执校验失败只把该条移到 `pending` 并写入 `reverse_validation.json`，其他差异继续交付。附件增删和附件字段差异统一使用 `component=附件`，协议书阶段只核对附件引用。阶段异常、超时或预算耗尽保留检查点，最终可交付 `status=partial`。`delivery_state=valid` 仅表示 JSON 结构有效。
