@@ -9,11 +9,15 @@
 
 ## 运行随包的 Word 提取脚本
 
-需要 Python 3.10+。DOCX 只用 Python 标准库。旧版 DOC 需要本机 LibreOffice。脚本搜索 PATH 与 Windows 默认安装目录，也可用 --soffice 或 TENDER_SOFFICE 指定可执行文件。转换采用独立临时目录与 LibreOffice 配置，原件只读。
+需要 Python 3.10+。DOCX 只用 Python 标准库。旧版 DOC 优先使用本机 LibreOffice，脚本搜索 PATH 与 Windows 默认安装目录，也可用 --soffice 或 TENDER_SOFFICE 指定可执行文件。Windows 无 LibreOffice 时，auto 模式使用已安装的 Microsoft Word，通过包内 word_convert.ps1 创建独立隐藏实例，不需 pywin32。也可用 --converter libreoffice 或 --converter word-com 指定。两个转换器均缺失时明确失败；指定的转换器失败时不再替用另一文件。
+
+转换使用独立临时目录，LibreOffice 另用独立配置；Word 禁用宏、只读打开、不加入最近文件，并串行创建转换实例。按本轮新进程及启动时间登记所有者，超时清理仅针对该实例；无法确定独立实例时停止。外部强制结束主机或整个进程树仍需排查本轮残留实例，不能据此声称所有取消情形都已自动回收。
 
 ~~~bash
 python "<技能目录>/scripts/word_extract.py" "<合同.docx 或 合同.doc>" --out "<新目录>"
 ~~~
+
+DOC 输出另含 source-converted.docx。extraction.json 的 source_sha256 对应原 DOC；conversion 记录转换器、原件与转换文件 SHA256、内容签名。同目录同名 DOCX 如存在，只核对其正文、表格、下划线、数学对象、页眉页脚及嵌入资源的结构签名，不复用、不覆盖；不同或损坏的副本记 WARN，仍使用本轮转换。此核验不是像素或分页一致性证明，域、对象、修订等 pending 仍须回查。迁移需复制整个 Skill（包括 PS1），转换器是宿主外部依赖，并未打包其安装程序。
 
 extraction.json 按主文档顺序记录段落、表格行列和合并标记。下划线记录保留 Unicode 字符偏移、左右文、格式来源及待核对标记。制表位底线、段落底边框、图形、修订和域需结合原件核对。语义空栏和范围确认依照本文下节。页眉、页脚、脚注和文本框不作为主文档正文提取。如合同组成显式引用这些内容，应另外核实。
 

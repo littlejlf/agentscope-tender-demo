@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import traceback
 from review_contract import REPORT_INSTRUCTION, REPORT_FORMAT_INSTRUCTION
@@ -138,6 +139,38 @@ async def run(args):
             error_type=type(error).__name__)
         return 1
 
+    # DOC必须在模型审查前建立原件转换链，失败即停止，不让模型自由替用同目录DOCX。
+    prepared = {}
+    from word_source import prepare_doc
+    try:
+        for role, source in (("template", args.template), ("contract", args.contract)):
+            if source.is_file() and source.suffix.lower() == ".doc":
+                log(1, "开始验证DOC原件转换，原文件保持只读", "doc.prepare_started", role=role)
+                folder = args.out / ("prepared-" + role + "-doc")
+                budget = args.timeout - (monotonic() - start)
+                if budget < 1:
+                    raise TimeoutError("DOC准备阶段已达到总时限")
+                preparation = asyncio.create_task(asyncio.to_thread(prepare_doc, source, folder, args.skill, min(180, int(budget))))
+                # 转换器输出单独留档，父日志每30秒说明仍等待，避免长任务失去阶段信息。
+                while not preparation.done():
+                    await asyncio.wait({preparation}, timeout=30)
+                    if not preparation.done():
+                        log(1, "仍在等待DOC转换及来源核验，详情写入本轮转换日志", "doc.prepare_waiting", role=role)
+                await preparation
+                prepared[role] = folder
+                log(1, "DOC本轮转换与原件来源核验通过", "doc.prepare_completed", role=role)
+    except asyncio.CancelledError:
+        log(1, "DOC准备已取消，正在等待转换器超时清理；已写文件保留", "doc.prepare_cancelled", "WARN")
+        raise
+    except Exception as error:
+        timed_out = isinstance(error, (TimeoutError, subprocess.TimeoutExpired))
+        message = ("DOC原件准备超时，已停止审查；请检查转换器及本轮清理日志" if timed_out else
+                   "DOC原件准备失败，已停止审查；请检查本轮转换日志，禁止替用未验证DOCX")
+        log(1, message, "doc.prepare_timeout" if timed_out else "doc.prepare_failed", "ERROR",
+            error_type=type(error).__name__, safe_stack=">".join(f"{Path(f.filename).name}:{f.lineno}:{f.name}" for f in traceback.extract_tb(error.__traceback__)))
+        (args.out / "run.json").write_text(json.dumps({"trace":trace,"agent_execution":"preparation_failed","semantic_accuracy_verified":False},ensure_ascii=False,indent=2),encoding="utf-8")
+        return 1
+
     toolkit = builtin_toolkit(args.skill, log)
 
     class LoggedModel(OpenAIChatModel):
@@ -177,8 +210,10 @@ async def run(args):
     )
     agent.set_console_output_enabled(False)
     inputs = {
-        "招标文件或合同模板": str(args.template.resolve()),
-        "合同": str(args.contract.resolve()),
+        "招标文件或合同模板": str(prepared.get("template", args.template).resolve()),
+        "合同": str(prepared.get("contract", args.contract).resolve()),
+        "招标原件": str(args.template.resolve()),
+        "合同原件": str(args.contract.resolve()),
         "Skill": str((args.skill / "SKILL.md").resolve()),
         "输出目录": str(args.out.resolve()),
         "结果文件": str((args.out / "comparison.json").resolve()),
@@ -189,6 +224,8 @@ async def run(args):
         inputs["上轮待复核报告"] = str(previous.resolve())
     task = ("请自主审查以下路径中的两份材料，依据Skill完成比较并保存结果。"
             "若输入是提取目录，template.md是正文，extraction.json是表格和下划线等来源证据。"
+            "DOC准备目录中的extraction.json及source-converted.docx已经本轮原件来源核验；以这些证据读取。"
+            "不得仅凭同名文件替用原件目录中的DOCX；原DOC转换失败时不得把DOCX实验称为DOC读取成功。"
             "若输入是原件，可按Skill通过内置执行工具运行包内提取脚本。"
             + json.dumps(inputs, ensure_ascii=False))
 
@@ -219,8 +256,11 @@ async def run(args):
         except ValueError:
             return {"error": "format_response_not_json"}
     try:
+        remaining = args.timeout - (monotonic() - start)
+        if remaining <= 0:
+            raise TimeoutError()
         delivery_state, _ = await asyncio.wait_for(
-            ensure_delivery(invoke_agent, task, args.out, log, repair=repair_format), args.timeout)
+            ensure_delivery(invoke_agent, task, args.out, log, repair=repair_format), remaining)
     except TimeoutError:
         failure = "timeout"
         log(2, "代理审查超时，已有文件保留，结果尚未验收", "review.timeout", "ERROR")
@@ -266,8 +306,11 @@ async def run(args):
         execution = json.loads(run_path.read_text(encoding="utf-8"))
         execution["post_filter_execution"] = "started"
         run_path.write_text(json.dumps(execution, ensure_ascii=False, indent=2), encoding="utf-8")
-        evidence = getattr(args, "template_evidence", None) or discover_evidence(args.out, args.template)
-        stats = finalize(args.out, args.contract, evidence, getattr(args, "confirmed_blank_fields", None))
+        discovery = {}
+        evidence = getattr(args, "template_evidence", None) or discover_evidence(args.out, args.template, discovery, args.skill)
+        if discovery:
+            log(3, "模板证据已按原件、范围与内容分组核对", "fill_filter.evidence_discovered", **discovery)
+        stats = finalize(args.out, args.contract, evidence, getattr(args, "confirmed_blank_fields", None), args.skill)
         execution.update(post_filter_execution="completed", post_filter=stats)
         run_path.write_text(json.dumps(execution, ensure_ascii=False, indent=2), encoding="utf-8")
         log(3, "填写范围核对完成，原报告与过滤依据已保留", "fill_filter.completed",

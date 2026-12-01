@@ -141,7 +141,7 @@ def source_position(location):
     return None
 
 
-def contract_text(path):
+def contract_text(path, evidence_root=None, skill=None):
     """从合同原件核对引文确实存在；不使用合同下划线决定排除边界。"""
     if path.suffix.lower() == ".docx":
         with ZipFile(path) as archive:
@@ -153,6 +153,9 @@ def contract_text(path):
         import pymupdf
         with pymupdf.open(path) as document:
             return [norm(line) for page in document for line in page.get_text().splitlines() if line.strip()]
+    if path.suffix.lower() == ".doc" and evidence_root is not None:
+        from word_source import doc_contract_lines
+        return [norm(line) for line in doc_contract_lines(path, evidence_root, skill)]
     return []
 
 
@@ -214,12 +217,12 @@ def decision(record, rows, signed_lines, blanks):
     return "keep_fixed_or_mixed_change", proof
 
 
-def filter_report(report, evidence, contract, blanks=()):
+def filter_report(report, evidence, contract, blanks=(), evidence_root=None, skill=None):
     """保留全部原始记录与决策，P仅在同一页/段落及双方引文完全一致时联动排除。"""
     validate_report(report)
     result = deepcopy(report)
     rows = load_units(evidence) if evidence else []
-    signed = contract_text(contract) if evidence else []
+    signed = contract_text(contract, evidence_root, skill) if evidence else []
     audit, removed, exclusions, used_ids = [], [], [], set()
     existing = {x.get("id") for name in ("differences", "pending", "exclusions") for x in report[name]}
     for item in report["differences"]:
@@ -266,25 +269,37 @@ def filter_report(report, evidence, contract, blanks=()):
     return result, audit
 
 
-def discover_evidence(out, template):
-    """只接纳提取器记录了相同原件摘要且MD未被修改的证据，旧产物须显式指定。"""
+def discover_evidence(out, template, diagnostics=None, skill=None):
+    """按原件、范围与内容去重；不同证据组保持歧义，不按目录名擅选。"""
     if not template.is_file():
         return None
     source_hash = digest(template)
-    choices = []
+    choices = {}
     for meta in out.rglob("extraction.json"):
         data = json.loads(meta.read_text(encoding="utf-8-sig"))
         if data.get("source_sha256") != source_hash:
             continue
+        if template.suffix.lower() == ".doc":
+            from word_source import verify_conversion
+            # 声称DOC来源却缺少原件转换链的产物不自动采信。
+            if not data.get("conversion"):
+                continue
+            verify_conversion(template, meta, skill)
+        # 摘要相同不代表证据相同；页范围、标记/待核结构和MD内容必须同时一致。
+        payload = {key:data.get(key) for key in ("pages", "paragraphs", "tables", "pending", "status", "page_count", "underline_counts", "watermark_patterns")}
+        structural_hash = sha256(json.dumps(payload,ensure_ascii=False,sort_keys=True).encode("utf-8")).hexdigest()
         md = meta.with_name("template.md")
         if md.is_file() and data.get("markdown_sha256") == digest(md):
-            choices.append(md)
+            choices.setdefault((source_hash, structural_hash, digest(md)), []).append(md)
         elif not md.exists() and "paragraphs" in data:
-            choices.append(meta)
-    return choices[0] if len(choices) == 1 else None
+            choices.setdefault((source_hash, structural_hash, None), []).append(meta)
+    if diagnostics is not None:
+        diagnostics.update(evidence_groups=len(choices), evidence_copies=sum(map(len, choices.values())),
+                           evidence_discovery="selected" if len(choices) == 1 else "conflicting" if choices else "unavailable")
+    return min(next(iter(choices.values())), key=lambda p:(len(p.parts),str(p))) if len(choices) == 1 else None
 
 
-def finalize(out, contract, evidence=None, blank_path=None):
+def finalize(out, contract, evidence=None, blank_path=None, skill=None):
     """先保存原报告快照，再原子替换最终报告；不覆盖既有审计快照。"""
     report_path = out / "comparison.json"
     draft_path = out / "comparison.draft.json"
@@ -296,7 +311,7 @@ def finalize(out, contract, evidence=None, blank_path=None):
                                          x.get("placeholder") not in ("", "/") or not x.get("evidence") or
                                          not (type(x.get("page")) is int or type(x.get("paragraph")) is int) for x in blanks):
         raise ValueError("已确认空栏配置无效")
-    final, audit = filter_report(report, evidence, contract, blanks)
+    final, audit = filter_report(report, evidence, contract, blanks, evidence_root=out, skill=skill)
     with draft_path.open("xb") as stream:
         stream.write(report_path.read_bytes())
     ledger = {"report_sha256": digest(draft_path), "contract_sha256": digest(contract),

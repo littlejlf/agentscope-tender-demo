@@ -6,6 +6,8 @@
 
 最终报告现增加局部填写过滤（fill_filter.py），保留原报告和过滤依据，不新增模型Agent或全文对齐工具。自动发现需提取器原件与MD摘要一致；无证据则保留候选，空字段或/须调用方独立确认。用法、边界、日志及离线验证见[填写过滤](docs/填写过滤.md)。
 
+相同来源、范围与内容的提取副本现合并选用，冲突副本仍不擅选。DOC输入在模型启动前转换并保存原件来源链，最终过滤重新验证该链；禁止使用同名DOCX默默替代。LibreOffice优先，Windows可使用本机Word备用。实现、日志与真实文件验证见[产物去重与DOC校验](docs/产物去重与DOC校验.md)。
+
 过滤兼容明确单页/单段位置，不按模型的条款增删标签跳过实际文本核对。交付事件delivery.checked新增固定格式诊断validation_hint，失败现场保存在comparison.attempt-N.json；格式诊断不含正文，模型补交能收到具体原因。实跑与离线重放结果分开记录，详见运行与评分、填写过滤文档。
 
 全部项目实现位于本目录：`skills/tender-contract-compare/` 是完整Skill（SKILL.md、references、scripts、依赖说明），`autonomous_compare.py` 是AgentScope入口，`review_contract.py`、`review_delivery.py` 是报告约定和交付检查，`evaluate_review.py` 是离线评分。`test-materials/` 保存本地合同与隔离答案，不纳入Git。各CLI的Skill默认指向脚本所在目录的随项目Skill；可用--skill显式覆盖。测试命令设置 `$skill = Join-Path $PWD 'skills/tender-contract-compare'`。已有PowerShell窗口须重新设置该变量；搬迁项目后沿用新目录即可，系统字体、Python依赖、DOC转换器等运行环境仍需按Skill依赖说明准备。

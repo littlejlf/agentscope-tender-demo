@@ -17,3 +17,5 @@
 PDF输出现在记录source_path、source_sha256及markdown_sha256；Word输出记录source_path、source_sha256，用于宿主区分模板、合同及被修改的中间产物。摘要只写产物，不在控制台输出正文。旧产物缺少摘要时宿主不能自动认定来源，需调用方显式提供模板证据。提取事件和级别不变。
 
 INFO 记录 word.accepted、word.read_started 或 word.conversion_started、word.converted、word.extracted 和 word.output_written。按 trace 关联校验、转换、读取和落盘。word.extracted 附段落、表格、下划线、待核对数量和状态。ERROR 记录 word.failed、word.unavailable 或 word.timeout。转换器缺失时检查 TENDER_SOFFICE 和 LibreOffice 安装，超时时核对文件及 --timeout，输出失败时检查目录及权限。日志不写正文和转换器输出。
+
+DOC转换另记录 INFO word.conversion_verified：表示已建立原件与本轮转换结果的摘要关联，不代表全文验收。INFO word.adjacent_verified 或 WARN word.adjacent_rejected：表示同名DOCX结构内容核对通过或拒绝，均继续使用本轮转换结果。不存在同名副本时不产生该事件。Word辅助程序只向父进程返回固定stage（validate/lock/create/owner/configure/open/save）、HRESULT、异常类型及脚本行号，不透传COM异常全文；word.failed可包含这些安全字段。按stage检查目标占用、转换锁、Word安装、独立进程判定及读写状态。word.timeout说明超时并尝试清理本轮实例，不等于提取完成。未找到LibreOffice时auto可使用本机Word；两者都不可用才停止。
