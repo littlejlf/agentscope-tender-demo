@@ -29,3 +29,7 @@ INFO 记录 `word.accepted`、`word.read_started`、`word.extracted` 和 `word.o
 旧版 DOC 转换由宿主负责，AgentScope 记录 `doc.host_conversion_started`、`doc.host_conversion_completed`、`doc.host_adjacent_verified`、`doc.host_adjacent_rejected`、`doc.host_verified`、`doc.host_timeout` 和 `doc.host_failed`。转换的固定诊断、后端和耗时写入宿主转换日志。Skill 中的 `word_extract.py` 只记录 DOCX 读取事件，拒绝 DOC 输入。
 
 排版等价与识别误差忽略由比对Agent按comparison.md判断，不改变以上提取事件及级别，也不清空提取器的pending或doubtful_glyphs。轮廓识别且形近的具体字符、来源和依据保存于报告exclusions；满足该来源与形近条件但仍无法判定的疑点写coverage。普通文本或仅有页级待核标记不能套用。不能把提取成功或报告交付日志解读为这些字符已核无误。控制台仍只记录阶段、状态和统计，不输出字形原文；排查时回查原提取证据与报告位置。
+
+## 可选宿主交付复核
+
+AgentScope 宿主在程序过滤后可从已定位候选发起一次独立模型请求。`final_review.started`、`final_review.completed` 和 `final_review.skipped` 为 INFO，记录送核、排除、跳过原因及耗时；清单拒绝、模型超时、取消或保存失败以同前缀的 WARN 记录。结合同一 trace 的模型请求查等待阶段。候选证据及排除原因为报告目录下的 `final_review.json`，控制台只记状态和统计。引文标签的修整不会改变提取证据。

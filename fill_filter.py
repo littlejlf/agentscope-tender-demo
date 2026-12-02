@@ -135,7 +135,7 @@ def load_units(path):
     return rows
 
 
-def locate(record, rows):
+def locate(record, rows, *, allow_short=False):
     """限定物理页或段落精确唯一定位，允许带锚点的长片段，拒绝短值猜测。"""
     position = source_position(record.get("template_location", {}))
     if position is None:
@@ -153,9 +153,9 @@ def locate(record, rows):
         end=start+len(quote)
         selected=[r for a,b,r in offsets if a<end and b>start]
         complete=''.join(r['text'] for r in selected)==quote
-        # 短值如24不能独立定位；长句片段须有字段锚点或足够正文，仍要求同页唯一精确命中。
+        # 短值通常不能独立定位；纯宽度复核可在位置内唯一命中后再核对原始字符。
         anchored=len(quote)>=6 and (bool(re.search(r'[:：]',quote)) or (len(quote)>=16 and len(re.findall(r'[\u3400-\u9fff]',quote))>=4))
-        if selected and (complete or anchored) and not any(r['unsupported'] for r in selected):
+        if selected and (complete or anchored or allow_short) and not any(r['unsupported'] for r in selected):
             hits.append({'text':quote,'mask':mask[start:end],'rows':selected,'quote_offset':start,
                          'position_rows': offsets, 'position_text': joined, 'position_mask': mask})
         start+=1

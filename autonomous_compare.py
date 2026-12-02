@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 from collections import defaultdict
+from contextlib import AsyncExitStack
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,8 @@ import sys
 import traceback
 from review_contract import REPORT_INSTRUCTION, REPORT_FORMAT_INSTRUCTION
 from review_delivery import ensure_delivery, inspect_delivery
-from fill_filter import discover_evidence, finalize
+from fill_filter import digest, discover_evidence, finalize
+from final_review import balance_report_quotes, review_once
 from credentials import get_api_key
 from execution_trace import child_timings, current_stage, prompt_stats, tool_metadata
 from time import monotonic
@@ -135,6 +137,11 @@ def builtin_toolkit(skill, log, tool_requests=None):
 
 async def run(args):
     """提供原始输入路径，让代理用内置工具读取、检索并直接写出结果。"""
+    async with AsyncExitStack() as cleanup:
+        return await run_review(args, cleanup)
+
+
+async def run_review(args, cleanup):
     trace, start = uuid4().hex[:12], monotonic()
     started_at = datetime.now(timezone.utc).isoformat()
     trace_path = args.out / 'execution-trace.jsonl'
@@ -147,7 +154,10 @@ async def run(args):
                     'structured.stage_finished', 'structured.stage_skipped', 'structured.format_degraded',
                     'structured.host_timing', 'structured.reverse_candidates', 'structured.reverse_reconciled',
                     'fill_filter.started', 'fill_filter.completed', 'fill_filter.failed',
-                    'delivery.completed', 'delivery.missing', 'review.failed', 'review.timeout', 'review.cancelled'}
+                    'delivery.completed', 'delivery.missing', 'review.failed', 'review.timeout', 'review.cancelled',
+                    'final_review.started', 'final_review.completed', 'final_review.skipped', 'final_review.invalid_response',
+                    'final_review.timeout', 'final_review.failed', 'final_review.cancelled', 'final_review.quotes_balanced',
+                    'final_review.write_failed'}
 
     def log(step, message, event, level="INFO", **fields):
         nonlocal trace_available
@@ -242,22 +252,24 @@ async def run(args):
                 raise RuntimeError('结构化审查总轮数已用完')
             self.review_requests = count + 1
             purpose = kwargs.pop('_trace_purpose', 'review')
+            step = 3 if purpose == 'final_review' else 2
             fields = {'stage': stage, 'model_request': count + 1, 'purpose': purpose}
             messages = kwargs.get('messages', values[0] if values else None)
-            log(2, '已发起模型请求，等待响应', 'model.requested', **fields,
-                prompt_source='format_repair' if purpose == 'format_repair' else 'agent_context',
+            log(step, '已发起模型请求，等待响应', 'model.requested', **fields,
+                prompt_source='local_evidence' if purpose == 'final_review' else
+                              'format_repair' if purpose == 'format_repair' else 'agent_context',
                 **prompt_stats(messages))
             began = monotonic()
             try:
                 result = await super().__call__(*values, **kwargs)
             except asyncio.CancelledError:
-                log(2, '模型请求已取消', 'model.cancelled', 'WARN', **fields,
+                log(step, '模型请求已取消', 'model.cancelled', 'WARN', **fields,
                     model_elapsed_ms=int((monotonic() - began) * 1000))
                 raise
             except Exception as error:
                 is_timeout = isinstance(error, (TimeoutError, httpx.TimeoutException, APITimeoutError))
                 code = getattr(error, 'status_code', None)
-                log(2, '模型请求等待超时' if is_timeout else '模型请求失败，请检查接口与访问权限',
+                log(step, '模型请求等待超时' if is_timeout else '模型请求失败，请检查接口与访问权限',
                     'model.timeout' if is_timeout else 'model.failed', 'ERROR', **fields,
                     model_elapsed_ms=int((monotonic() - began) * 1000), cause_chain=safe_error_chain(error),
                     safe_stack='>'.join(f'{Path(frame.filename).name}:{frame.lineno}:{frame.name}'
@@ -272,7 +284,7 @@ async def run(args):
             usage = getattr(result, 'usage', None)
             token_counts = {name: value for name in ('input_tokens', 'output_tokens')
                             if type(value := getattr(usage, name, None)) is int}
-            log(2, '模型已返回下一步判断', 'model.responded', **fields,
+            log(step, '模型已返回响应', 'model.responded', **fields,
                 model_elapsed_ms=duration, tool_calls=len(calls), **token_counts)
             return result
 
@@ -284,6 +296,15 @@ async def run(args):
         model_name=args.model, api_key=api_key, stream=False,
         client_kwargs=client_options, generate_kwargs={"extra_body": {"enable_thinking": False}},
     )
+    async def close_model():
+        try:
+            await model.client.close()
+            log(3, "模型网络资源已释放", "model.closed")
+        except Exception as error:
+            log(3, "模型网络资源清理失败，请检查连接状态", "model.cleanup_failed", "ERROR",
+                cause_chain=safe_error_chain(error))
+
+    cleanup.push_async_callback(close_model)
     log(1, "已挂载 Skill 和四个内置工具，TLS证书校验开启", "agent.ready", transport=transport)
     agent = ReActAgent(
         name="ContractReviewer",
@@ -331,10 +352,17 @@ async def run(args):
             if not active:
                 log(2, '审查仍在执行，当前没有等待中的模型或内置工具调用', 'review.waiting')
             for (kind, number), (stage, operation, since) in list(active.items()):
-                log(2, '仍在等待模型响应' if kind == 'model' else '仍在等待内置工具完成', 'review.waiting',
+                log(3 if stage == 'final_review' else 2,
+                    '仍在等待模型响应' if kind == 'model' else '仍在等待内置工具完成', 'review.waiting',
                     stage=stage, wait_kind=kind, call_number=number, operation=operation, waiting_ms=now - since)
 
     waiting = asyncio.create_task(heartbeat())
+
+    async def stop_waiting():
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+    cleanup.push_async_callback(stop_waiting)
     failure = None
     delivery_state = "not_checked"
     async def invoke_agent(message):
@@ -386,14 +414,6 @@ async def run(args):
             safe_stack=">".join(f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
                                 for frame in traceback.extract_tb(error.__traceback__)[-6:]))
     finally:
-        waiting.cancel()
-        await asyncio.gather(waiting, return_exceptions=True)
-        try:
-            await model.client.close()
-            log(2, "模型网络资源已释放", "model.closed")
-        except Exception as error:
-            log(2, "模型网络资源清理失败，请检查连接状态", "model.cleanup_failed", "ERROR",
-                cause_chain=safe_error_chain(error))
         # 运行说明与代理报告分开，避免给报告伪造已读覆盖或正确性背书。
         (args.out / "run.json").write_text(json.dumps({
             "trace": trace, "model": args.model, "review_mode": "structured_md_stages" if getattr(args,'structured_review',False) else "agent_builtin_tools",
@@ -422,6 +442,7 @@ async def run(args):
                    "invalid_json": "报告不是有效的UTF-8 JSON", "invalid_schema": "报告字段不符合1.0约定"}
         log(3, "有限补交后仍未完成：" + reasons[delivery_state] + "；请查看本次目录agent-final文件及中间产物", "delivery.missing", "ERROR", delivery_state=delivery_state)
         return 1
+    evidence = None
     try:
         log(3, "开始核对候选差异的模板填写范围", "fill_filter.started")
         run_path = args.out / "run.json"
@@ -476,12 +497,35 @@ async def run(args):
         report['coverage'].append({'description':'后置填写过滤未完成，当前为部分结果，需复核填写排除。','error_type':type(error).__name__})
         (args.out/'comparison.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
         execution['post_filter_execution']='degraded'
+        evidence = None
         log(3,'已保留部分报告，填写过滤缺口已写入coverage','fill_filter.degraded','WARN')
+    report_path = args.out / 'comparison.json'
+    ledger = await review_once(report, evidence, args, model, log, args.timeout-(monotonic()-start))
+    repaired = balance_report_quotes(report)
+    log(3, '已核对最终引文的成对下划线标签', 'final_review.quotes_balanced', repaired_quotes=repaired)
+    try:
+        ledger.update(report_sha256_before_review=digest(report_path), repaired_quotes=repaired)
+        (args.out/'final_review.json').write_text(json.dumps(ledger, ensure_ascii=False, indent=2), encoding='utf-8')
+        temporary = report_path.with_suffix('.delivery.tmp')
+        temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+        os.replace(temporary, report_path)
+    except OSError as error:
+        # 复核是增量处理，审计或保存失败时保留程序过滤已经交付的报告。
+        log(3, '复核产物未能保存，回退到已有报告，请检查目录和磁盘', 'final_review.write_failed', 'WARN',
+            error_type=type(error).__name__, errno=error.errno)
+        state, report = inspect_delivery(report_path)
+        if state != 'valid':
+            return 1
+        ledger.update(status='write_failed', decisions=[], repaired_quotes=0)
+    execution.update(final_review={**{k: ledger[k] for k in ('status', 'elapsed_ms', 'repaired_quotes', 'omitted_by_limit')},
+                                   'candidate_count': len(ledger['candidate_ids']), 'excluded': len(ledger['decisions'])},
+                     model_requests=getattr(model, 'review_requests', 0), call_timing_by_stage=timing)
     report_status = report.get("status")
     report_status = report_status if report_status in {"complete", "partial"} else "unspecified"
     execution.update(delivery_state='valid', report_status=report_status,
                      elapsed_ms=int((monotonic()-start)*1000), finished_at=datetime.now(timezone.utc).isoformat())
     run_path.write_text(json.dumps(execution,ensure_ascii=False,indent=2),encoding='utf-8')
+    await cleanup.aclose()
     log(3, "代理结果文件已生成，报告结论由模型给出", "delivery.completed", report_status=report_status)
     return 0
 
