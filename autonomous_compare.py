@@ -455,7 +455,8 @@ async def run(args):
         run_path.write_text(json.dumps(execution, ensure_ascii=False, indent=2), encoding="utf-8")
         log(3, "填写范围核对完成，原报告与过滤依据已保留", "fill_filter.completed",
             filtered=stats["filtered_differences"], filtered_pending=stats["filtered_pending"],
-            semantic_placeholders=stats["filtered_semantic_placeholders"], evidence_status=stats["evidence_status"])
+            semantic_placeholders=stats["filtered_semantic_placeholders"],
+            continuation_filtered=stats["filtered_after_continuation"], evidence_status=stats["evidence_status"])
         final_state, report = inspect_delivery(args.out / "comparison.json")
         if final_state != "valid":
             raise ValueError("过滤后报告校验失败")

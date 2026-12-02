@@ -4,6 +4,7 @@ import argparse
 from copy import deepcopy
 from difflib import SequenceMatcher
 from hashlib import sha256
+from html import escape
 from html.parser import HTMLParser
 import json
 import os
@@ -31,12 +32,13 @@ def fold_char(char):
 
 class MarkedText(HTMLParser):
     """只解释提取器的u标记；表格、图片和未知标签禁止自动排除。"""
-    def __init__(self, markup):
+    def __init__(self, markup, *, display_quote=False):
         super().__init__(convert_charrefs=True)
         self.text, self.mask, self.depth, self.unsupported = [], [], 0, False
+        self.raw = [] if display_quote else None
         self.feed(markup)
         self.close()
-        if self.depth:
+        if self.depth and not display_quote:
             self.unsupported = True
 
     def handle_starttag(self, tag, attrs):
@@ -48,10 +50,12 @@ class MarkedText(HTMLParser):
     def handle_endtag(self, tag):
         if tag == "u" and self.depth:
             self.depth -= 1
-        else:
+        elif tag != "u" or self.raw is None:
             self.unsupported = True
 
     def handle_data(self, value):
+        if self.raw is not None:
+            self.raw.append(value)
         for char in value:
             if not char.isspace():
                 self.text.append(fold_char(char))
@@ -66,8 +70,29 @@ def unit(markup, location):
 
 def quote_text(value):
     """报告引文可带u展示标记，但排除掩码始终只取原提取证据。"""
-    parsed=MarkedText(value)
+    # 报告截断时展示标签可能失配，文本仍须回查原件；原提取标记保持严格解析。
+    parsed = MarkedText(value, display_quote=True)
     return None if parsed.unsupported else ''.join(parsed.text)
+
+
+def mark_template_quote(quote, mask):
+    """用原模板掩码生成成对标记，保留引文中的原字和空白。"""
+    raw = ''.join(MarkedText(quote, display_quote=True).raw)
+    parts, marked = [], False
+    flags = iter(mask)
+    for char in raw:
+        if char in '\r\n' and marked:
+            parts.append('</u>')
+            marked = False
+        if not char.isspace():
+            flag = next(flags)
+            if flag != marked:
+                parts.append('<u>' if flag else '</u>')
+                marked = flag
+        parts.append(escape(char, quote=False))
+    if marked:
+        parts.append('</u>')
+    return ''.join(parts)
 
 
 def load_units(path):
@@ -131,7 +156,8 @@ def locate(record, rows):
         # 短值如24不能独立定位；长句片段须有字段锚点或足够正文，仍要求同页唯一精确命中。
         anchored=len(quote)>=6 and (bool(re.search(r'[:：]',quote)) or (len(quote)>=16 and len(re.findall(r'[\u3400-\u9fff]',quote))>=4))
         if selected and (complete or anchored) and not any(r['unsupported'] for r in selected):
-            hits.append({'text':quote,'mask':mask[start:end],'rows':selected,'quote_offset':start})
+            hits.append({'text':quote,'mask':mask[start:end],'rows':selected,'quote_offset':start,
+                         'position_rows': offsets, 'position_text': joined, 'position_mask': mask})
         start+=1
     return hits[0] if len(hits) == 1 else None
 
@@ -202,6 +228,46 @@ def whole_field_placeholder(source, target):
             "template_value_range": [match.start("value"), match.end("value")]}
 
 
+def compare_changes(source, target):
+    """计算规范化引文中的文字变化。"""
+    return [op for op in SequenceMatcher(None, source, target, autojunk=False).get_opcodes() if op[0] != 'equal']
+
+
+def changes_inside(changes, mask):
+    """插入点两侧均须有模板下划线证据，避免吞掉栏外新增规则。"""
+    return bool(changes) and all(
+        all(mask[start:end]) if start != end else 0 < start < len(mask) and mask[start-1] and mask[start]
+        for _, start, end, _, _ in changes
+    )
+
+
+def align_quote_continuations(found, target, changes):
+    """用同页或同段的紧邻原文补齐引文首尾，仅纳入逐字相符的续文。"""
+    source = found['text']
+    start = found['quote_offset']
+    end = start + len(source)
+    left = right = 0
+    retained = []
+    original = found['position_text']
+    for tag, at, until, begin, stop in changes:
+        extra = target[begin:stop]
+        if tag == 'insert' and at == 0 and start >= len(extra) and original[start - len(extra):start] == extra:
+            left = len(extra)
+        elif tag == 'insert' and at == len(source) and original.startswith(extra, end):
+            right = len(extra)
+        else:
+            retained.append((tag, at, until, begin, stop))
+    if not (left or right):
+        return None
+    lower, upper = start - left, end + right
+    selected = [row for a, b, row in found['position_rows'] if a < upper and b > lower]
+    if any(row['unsupported'] for row in selected):
+        return None
+    # 续文字面一致时只移除对应的首尾插入操作，保留其余实际改动的匹配位置。
+    shifted = [(tag, at + left, until + left, begin, stop) for tag, at, until, begin, stop in retained]
+    return shifted, found['position_mask'][lower:upper], selected, (left, right)
+
+
 def decision(record, rows, signed_lines, blanks):
     """变化全部位于确定填写区才排除；插入边界和混合变化保持原记录。"""
     found = locate(record, rows)
@@ -212,23 +278,27 @@ def decision(record, rows, signed_lines, blanks):
     if not quote_exists(target, signed_lines):
         return "keep_contract_quote_unverified", None
     source, mask = found["text"], found["mask"]
-    changes = [op for op in SequenceMatcher(None, source, target, autojunk=False).get_opcodes() if op[0] != "equal"]
+    changes = compare_changes(source, target)
     if not changes:
-        return "keep_no_text_change", None
-    all_inside = True
-    for _, start, end, _, _ in changes:
-        if start == end:
-            # 插入恰好位于填写边界时无法确定归属，不能靠猜测过滤固定新增词。
-            inside = 0 < start < len(mask) and mask[start-1] and mask[start]
-        else:
-            inside = all(mask[start:end])
-        all_inside &= inside
+        return "keep_no_text_change", {"template_quote_display": mark_template_quote(record['template_quote'], mask)}
+    all_inside = changes_inside(changes, mask)
+    aligned = align_quote_continuations(found, target, changes) if not all_inside and any(mask) else None
+    source_rows = found['rows']
+    continuation = None
+    if aligned:
+        expanded_changes, expanded_mask, expanded_rows, lengths = aligned
+        if changes_inside(expanded_changes, expanded_mask):
+            all_inside, changes, source_rows = True, expanded_changes, expanded_rows
+            continuation = {'prefix_chars': lengths[0], 'suffix_chars': lengths[1]}
     proof = {"template_location": record["template_location"],
-             "range_basis": "去除排版空白并折叠单字符全角ASCII后的双方候选引文，Unicode字符零起点左闭右开；原行另行保留",
-             "source_rows": [{"location": r["location"], "markup": r["markup"]} for r in found["rows"]],
+             "range_basis": "规范化模板核对文本与合同引文，Unicode字符零起点左闭右开；原行另行保留",
+             "template_quote_display": mark_template_quote(record['template_quote'], mask),
+             "source_rows": [{"location": r["location"], "markup": r["markup"]} for r in source_rows],
              "changes": [{"operation": tag, "template_range": [a, b], "contract_range": [c, d]}
                          for tag, a, b, c, d in changes]}
     if all_inside:
+        if continuation:
+            proof['verified_continuation'] = continuation
         return "exclude_template_underlined_value", proof
     # 原文必须是唯一定位且可读的单行/段完整字段，不能因全卷其他位置有“无”或“/”而排除。
     placeholder = whole_field_placeholder(source, target) if len(found["rows"]) == 1 else None
@@ -261,24 +331,28 @@ def filter_report(report, evidence, contract, blanks=(), evidence_root=None, ski
     result = deepcopy(report)
     rows = load_units(evidence) if evidence else []
     signed = contract_text(contract, evidence_root, skill) if evidence else []
-    audit, removed, exclusions, used_ids = [], [], [], set()
+    audit, removed, exclusions, kept = [], [], [], []
     existing = {x.get("id") for name in ("differences", "pending", "exclusions") for x in report[name]}
     for item in report["differences"]:
         # 模型可能把值改为/标成条款删除；依据双方完整原文及固定锚点判断，不能由kind决定绕过过滤。
         reason, proof = decision(item, rows, signed, blanks) if item["kind"] in {"fixed_change", "clause_added", "clause_deleted"} else ("keep_non_text_change", None)
         audit.append({"id": item["id"], "reason": reason, "proof": proof, "original_record": item})
+        rendered = deepcopy(item)
+        if proof and 'template_quote_display' in proof:
+            rendered['template_quote'] = proof['template_quote_display']
         if reason.startswith("exclude_"):
             removed.append(item)
             ident = "AUTO-FILL-" + item["id"]
             while ident in existing:
                 ident += "-1"
             existing.add(ident)
-            exclusions.append({**deepcopy(item), "id": ident, "original_difference_id": item["id"],
+            exclusions.append({**rendered, "id": ident, "original_difference_id": item["id"],
                                "original_description": item["description"],
                                "description": "程序核对后排除：变化完全位于已确认的模板填写范围。",
                                "filter_reason": reason, "filter_evidence": proof})
-            used_ids.add(item["id"])
-    result["differences"] = [d for d in report["differences"] if d["id"] not in used_ids]
+        else:
+            kept.append(rendered)
+    result["differences"] = kept
     kept_pending = []
     for item in report["pending"]:
         match = next((d for d in removed if source_position(item.get("template_location", {})) is not None and
@@ -304,6 +378,7 @@ def filter_report(report, evidence, contract, blanks=(), evidence_root=None, ski
         name: sum(d["component"] == name for d in result["differences"]) for name in ("协议书", "通用条款", "专用条款", "附件")}}
     result["post_filter"] = {"filtered_differences": len(removed), "filtered_pending": len(report["pending"])-len(kept_pending),
                              "filtered_semantic_placeholders": sum(a["reason"] == "exclude_whole_field_placeholder" for a in audit),
+                             "filtered_after_continuation": sum(bool((a.get('proof') or {}).get('verified_continuation')) for a in audit),
                              "evidence_status": "available" if evidence else "unavailable_no_automatic_exclusion",
                              "note": "仅过滤确定填写变化；不证明模型报告及其他解释全部正确。原始说明和汇总以draft为准。"}
     validate_report(result)
@@ -425,7 +500,7 @@ def main():
         args.out.mkdir(parents=True)
         (args.out/"comparison.json").write_bytes(args.report.read_bytes())
         stats = finalize(args.out, args.contract, args.template_evidence, args.confirmed_blank_fields)
-        print(f"[步骤 2/2 成功] 过滤完成，原报告与依据已保留 | level=INFO event=fill_filter.completed trace={trace} elapsed_ms={int((monotonic()-started)*1000)} filtered={stats['filtered_differences']} semantic_placeholders={stats['filtered_semantic_placeholders']}", flush=True)
+        print(f"[步骤 2/2 成功] 过滤完成，原报告与依据已保留 | level=INFO event=fill_filter.completed trace={trace} elapsed_ms={int((monotonic()-started)*1000)} filtered={stats['filtered_differences']} semantic_placeholders={stats['filtered_semantic_placeholders']} continuation_filtered={stats['filtered_after_continuation']}", flush=True)
         return 0
     except Exception as error:
         import traceback

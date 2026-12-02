@@ -27,12 +27,12 @@ def report(before, after, page=91):
 
 
 class FillTests(unittest.TestCase):
-    def check_case(self, markup, before, after, expected, *, page=91, blank=(), meta=None):
+    def check_case(self, markup, before, after, expected, *, page=91, blank=(), meta=None, contract_text=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             md, contract = root/"template.md", root/"signed.docx"
             md.write_text('<!-- PDF 物理页 91 -->\n'+markup, encoding="utf-8")
-            write_contract(contract, after)
+            write_contract(contract, after if contract_text is None else contract_text)
             if meta:
                 (root/"extraction.json").write_text(json.dumps(meta), encoding="utf-8")
             result, audit = filter_report(report(before, after, page), md, contract, blank)
@@ -44,6 +44,27 @@ class FillTests(unittest.TestCase):
         self.assertEqual(result["exclusions"][0]["original_difference_id"], "D1")
         self.check_case('缺陷责任期限：<u>24</u>个月', '缺陷责任期限：24个月', '质量保修期限：36个月', 0)
         self.check_case('首付比例：50%', '首付比例：50%', '首付比例：60%', 0)
+
+    def test_recover_exact_continuations_and_close_template_display(self):
+        middle = '监理人受发包人委托全面检查、监督和管理之职责'
+        changed = middle.replace('之', '')
+        prefix, suffix = '（4）负责日常监理。', '并实行严格监理。'
+        result, audit = self.check_case(
+            prefix + '\n<u>' + middle + '</u>\n<u>' + suffix + '</u>',
+            middle, prefix + '<u>' + changed + suffix, 1,
+            contract_text=prefix + changed + suffix,
+        )
+        self.assertEqual(result['exclusions'][0]['template_quote'], '<u>' + middle + '</u>')
+        self.assertEqual(result['post_filter']['filtered_after_continuation'], 1)
+        self.assertEqual(len(audit[0]['proof']['source_rows']), 3)
+        self.assertEqual(audit[0]['original_record']['template_quote'], middle)
+
+        # 模板的真实续文可补齐，合同独有的新增条件仍需要核对。
+        self.check_case('<u>' + middle + '</u>\n<u>' + suffix + '</u>',
+                        '<u>' + middle + '</u>', changed + suffix + '增加赔偿责任。', 0)
+        # 模型自带的标签仅供显示，固定原文仍按原模板掩码判断。
+        result, _ = self.check_case(middle, '<u>' + middle + '</u>', changed, 0)
+        self.assertEqual(result['differences'][0]['template_quote'], middle)
 
     def test_wrong_page_duplicate_fragment_and_unsupported(self):
         self.check_case('字段：<u>24</u>', '字段：24', '字段：36', 0, page=92)
