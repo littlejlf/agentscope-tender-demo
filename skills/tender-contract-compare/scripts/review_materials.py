@@ -13,6 +13,7 @@ from uuid import uuid4
 
 COMPONENTS = ('协议书', '通用条款', '专用条款', '附件')
 STATES = ('正文已提取', '仅标题', '仅引用', '提取不完整')
+ABSENCE_STATES = ('原件未附', '仅引用')
 
 
 class MaterialValidationError(ValueError):
@@ -119,8 +120,15 @@ def validate_scope(scope, blocks, meta):
         nodes.append({**node,'level':node.get('level',1),'original_number':node.get('original_number',''),
                       'block_ids':[x['id'] for x in selected],'missing_pages':missing})
     absent=scope.get('unavailable',[])
-    if not isinstance(absent,list) or any(x.get('component') not in COMPONENTS or x.get('status') not in ('仅引用','原件未附','未确认') or not x.get('reason') for x in absent): raise MaterialValidationError('未附组成须有明确状态与依据')
-    if {n['component'] for n in nodes}|{n['component'] for n in absent} != set(COMPONENTS): raise MaterialValidationError('四个合同组成必须分别声明范围或缺口')
+    if not isinstance(absent,list) or any(
+        x.get('component') not in COMPONENTS or x.get('status') not in (*ABSENCE_STATES, '未确认')
+        or not isinstance(x.get('reason'), str) or not x['reason'].strip() for x in absent
+    ): raise MaterialValidationError('未附组成须有明确状态与依据')
+    node_components = {n['component'] for n in nodes}
+    absent_components = {n['component'] for n in absent}
+    if node_components & absent_components or len(absent_components) != len(absent):
+        raise MaterialValidationError('同一组成的范围和缺口声明重复或冲突')
+    if node_components | absent_components != set(COMPONENTS): raise MaterialValidationError('四个合同组成必须分别声明范围或缺口')
     return nodes,absent
 
 
@@ -186,6 +194,35 @@ def normalize_scope(scope, blocks, meta):
     return result, audit
 
 
+def independent_absences(scope, blocks):
+    """目录降级时只保留同份材料上明确核实、且与节点无冲突的未附声明。"""
+    if not isinstance(scope, dict) or scope.get('confirmed') is not True:
+        return []
+    nodes, declarations = scope.get('nodes'), scope.get('unavailable')
+    if not isinstance(nodes, list) or not nodes or not isinstance(declarations, list):
+        return []
+    # 起止锚点须能在当前提取中定位，无法定位的声明交回 Agent 核对。
+    anchor_ids = {b['id'] for b in blocks}
+    if any(not isinstance(n, dict) or n.get('component') not in COMPONENTS
+           or any(not isinstance(n.get(k), str) or n[k] not in anchor_ids for k in ('start', 'end'))
+           for n in nodes):
+        return []
+    if any(not isinstance(d, dict) or d.get('component') not in COMPONENTS for d in declarations):
+        return []
+    node_components = {n['component'] for n in nodes}
+    retained = []
+    for component in COMPONENTS:
+        entries = [d for d in declarations if d['component'] == component]
+        # 有正文节点或多份声明时，由 Agent 重新核实，避免误跳过整个组成。
+        if component in node_components or len(entries) != 1:
+            continue
+        entry = entries[0]
+        reason = entry.get('reason')
+        if entry.get('status') in ABSENCE_STATES and isinstance(reason, str) and reason.strip():
+            retained.append({'component': component, 'status': entry['status'], 'reason': reason})
+    return retained
+
+
 def build(extraction, out, scope_path=None):
     """生成新目录，索引锚点同时指向MD行号及原页；不覆盖原产物。"""
     if out.exists(): raise FileExistsError('阅读材料目录已存在')
@@ -203,7 +240,8 @@ def build(extraction, out, scope_path=None):
             scope = None
             audit = [{'action': 'unconfirmed_fulltext', 'reason': '目录范围无法可靠整理，保留原声明供模型核对'}]
     if scope is None:
-        nodes, unavailable = [], []
+        nodes, unavailable = [], independent_absences(scope_original, blocks)
+        audit.extend({'action': 'retain_independent_absence', 'component': x['component']} for x in unavailable)
     out.mkdir(parents=True)
     raw=out/'raw';raw.mkdir()
     shutil.copy2(extraction/'extraction.json',raw/'extraction.json')
@@ -260,7 +298,9 @@ def build(extraction, out, scope_path=None):
         (evidence/'extraction.json').write_text(json.dumps(derived,ensure_ascii=False,indent=2),encoding='utf-8')
         index.update(filter_evidence_file=target.relative_to(out).as_posix(),filter_evidence_sha256=digest(target),filter_metadata_sha256=digest(evidence/'extraction.json'))
     if scope_original is not None:
-        (out/'scope.original.json').write_text(json.dumps(scope_original,ensure_ascii=False,indent=2),encoding='utf-8')
+        archive = out/'scope.original.json'
+        archive.write_text(json.dumps(scope_original,ensure_ascii=False,indent=2),encoding='utf-8')
+        index['scope_original_sha256'] = digest(archive)
     (out/'目录.json').write_text(json.dumps(index,ensure_ascii=False,indent=2),encoding='utf-8')
     navigation=['# 阅读目录','', '已由Agent确认范围' if scope else '范围尚未确认：以下只是标题候选，不能据此认定新增或缺少。','']
     for n in nodes:
@@ -295,6 +335,13 @@ def verify(package):
             if not file.is_relative_to(package.resolve()) or digest(file)!=n['file_sha256']:raise MaterialValidationError('节点正文路径越界或已被修改')
         file=(package/data['filter_evidence_file']).resolve()
         if not file.is_relative_to(package.resolve()) or digest(file)!=data['filter_evidence_sha256'] or digest(package/'confirmed-evidence/extraction.json')!=data['filter_metadata_sha256']:raise MaterialValidationError('范围绑定的过滤证据被修改')
+    elif data['unavailable']:
+        archive = package/'scope.original.json'
+        if not archive.is_file() or digest(archive) != data.get('scope_original_sha256'):
+            raise MaterialValidationError('已保留的未附声明缺少原声明或摘要不一致')
+        scope = json.loads(archive.read_text(encoding='utf-8-sig'))
+        if data['nodes'] or data['unavailable'] != independent_absences(scope, expected):
+            raise MaterialValidationError('已保留的未附声明与原声明不一致')
     return data
 
 
@@ -337,7 +384,9 @@ def main():
             if args.extraction is None or args.out is None: raise MaterialValidationError('缺少材料目录或输出目录')
             data=build(args.extraction,args.out,args.scope)
             if data['scope_adjustments']:
-                log('目录已自动整理或降级，按目录状态继续阅读正文','materials.scope_adjusted','WARN',adjustments=len(data['scope_adjustments']),confirmed=data['confirmed'])
+                log('目录已自动整理或降级，按目录状态继续阅读正文','materials.scope_adjusted','WARN',
+                    adjustments=len(data['scope_adjustments']),confirmed=data['confirmed'],
+                    retained_absences=sum(a['action']=='retain_independent_absence' for a in data['scope_adjustments']))
             log('阅读材料与MD页号导航已保存','materials.written',blocks=len(data['blocks']),nodes=len(data['nodes']),confirmed=data['confirmed'])
         return 0
     except Exception as error:

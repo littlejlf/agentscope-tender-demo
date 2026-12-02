@@ -141,7 +141,8 @@ def recover_materials(args, log):
         state[role] = entry
         log(2, '该侧阅读材料已核验，按可用范围继续' if entry['path'] else '该侧无可信提取正文，记录缺口并保留另一侧结果',
             'structured.materials_available', 'INFO' if entry['mode']=='confirmed' else 'WARN', role=role,
-            mode=entry['mode'], nodes=len(indices[role]['nodes']))
+            mode=entry['mode'], nodes=len(indices[role]['nodes']),
+            retained_absences=len(indices[role]['unavailable']) if entry['mode']=='fulltext' else 0)
     dump(args.out/'materials-state.json', state)
     return module, indices
 
@@ -543,16 +544,26 @@ async def _review(invoke, task, args, log, repair=None):
     for key, component in PARTS:
         folder = parts/key
         folder.mkdir(exist_ok=True)
-        absent = any(x['confirmed'] and not any(n['component']==component for n in x['nodes']) and
-                     any(n['component']==component and n['status'] in ('原件未附','仅引用') for n in x['unavailable'])
-                     for x in indices.values())
+        # 降级目录可保留经过来源校验的独立缺失声明，未知范围仍交给 Agent 核对。
+        absence_evidence = {
+            role: [n for n in index['unavailable'] if n['component'] == component
+                   and n['status'] in module.ABSENCE_STATES]
+            for role, index in indices.items()
+        }
+        absence_evidence = {role: rows for role, rows in absence_evidence.items() if rows}
+        absent = bool(absence_evidence)
         if absent or getattr(args, '_review_budget_exhausted', False):
             reason = ('一侧该组成已核实未附正文，按目录记录覆盖缺口。' if absent else
                       '模型总轮数已用完，本组成尚未审查。')
             reports[key] = empty_report(reason, component)
-            reports[key]['coverage'][0]['source_scope'] = {role: x['unavailable'] for role, x in indices.items()}
-            log(2, '按已知材料缺口保存本组成状态，继续后续组成', 'structured.stage_skipped', component=component,
-                reason_code='body_unavailable' if absent else 'budget_exhausted')
+            if absent:
+                reports[key]['coverage'][0]['source_scope'] = absence_evidence
+                source = 'confirmed_directory' if any(indices[role]['confirmed'] for role in absence_evidence) else 'preserved_scope'
+                log(2, '已核实一侧缺少该组成正文，记录覆盖缺口并继续后续组成', 'structured.stage_skipped',
+                    component=component, reason_code='body_unavailable', absence_source=source)
+            else:
+                log(2, '模型总轮数已用完，登记本组成尚未审查', 'structured.stage_skipped',
+                    component=component, reason_code='budget_exhausted')
         else:
             message = f'''本阶段只审查{component}。阅读材料路径和模式见 {out/'materials-state.json'}。
 先读各侧目录，再读该组成正文。若某侧目录路径为空，直接使用任务中的原件路径和Skill工具补读该侧，不因目录缺失停止整组。confirmed=false时从全文.md、候选标题和原页号自主查找该组成，记录归属缺口。

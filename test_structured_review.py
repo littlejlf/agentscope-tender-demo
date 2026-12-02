@@ -41,7 +41,67 @@ def scope_for(module,extract):
 def write_json(path,data):path.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
 
 
+def scope_with_cross_component_overlap(module, extract):
+    scope = scope_for(module, extract)
+    scope['nodes'] = [node for node in scope['nodes'] if node['component'] != '通用条款']
+    scope['nodes'][-2]['end'] = scope['nodes'][-1]['start']
+    scope['unavailable'] = [{'component': '通用条款', 'status': '仅引用',
+                             'reason': '测试依据：合同章只有引用'}]
+    return scope
+
+
 class MaterialTests(unittest.TestCase):
+    def test_fulltext_preserves_only_unambiguous_absence_with_verifiable_archive(self):
+        module = material_reader(SKILL)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, extract = pdf_fixture(root, pages=[
+                (2, '合同协议书'), (3, '详见通用合同条款'), (4, '专用合同条款'), (5, '附件二：材料表'),
+            ])
+            scope = scope_with_cross_component_overlap(module, extract)
+            scope_file = root/'scope.json'
+            write_json(scope_file, scope)
+            package = root/'package'
+            index = module.build(extract, package, scope_file)
+            self.assertFalse(index['confirmed'])
+            self.assertEqual(index['nodes'], [])
+            self.assertEqual(module.verify(package)['unavailable'], scope['unavailable'])
+            self.assertEqual(index['scope_adjustments'][-1],
+                             {'action': 'retain_independent_absence', 'component': '通用条款'})
+            with self.assertRaisesRegex(ValueError, '已确认合同组成'):
+                module.search(package, '材料表', '附件')
+
+            altered = deepcopy(index)
+            altered['unavailable'][0]['status'] = '原件未附'
+            write_json(package/'目录.json', altered)
+            with self.assertRaisesRegex(ValueError, '与原声明不一致'):
+                module.verify(package)
+            write_json(package/'目录.json', index)
+            write_json(package/'scope.original.json', {})
+            with self.assertRaisesRegex(ValueError, '摘要不一致'):
+                module.verify(package)
+
+            def without_preserved_claim(modify):
+                candidate = deepcopy(scope)
+                modify(candidate)
+                return candidate
+
+            original_general = scope_for(module, extract)['nodes'][1]
+            variations = (
+                without_preserved_claim(lambda s: s.update(confirmed=False)),
+                without_preserved_claim(lambda s: s['unavailable'][0].update(status='未确认')),
+                without_preserved_claim(lambda s: s['unavailable'][0].update(reason=' ')),
+                without_preserved_claim(lambda s: s['unavailable'].extend(deepcopy(s['unavailable']))),
+                without_preserved_claim(lambda s: s['nodes'].append(original_general)),
+                without_preserved_claim(lambda s: s['nodes'][0].update(start='B999999')),
+            )
+            for number, candidate in enumerate(variations):
+                with self.subTest(number=number):
+                    destination = root/f'variant-{number}'
+                    write_json(scope_file, candidate)
+                    module.build(extract, destination, scope_file)
+                    self.assertEqual(module.verify(destination)['unavailable'], [])
+
     def test_search_cli_saves_receipt_without_query_in_logs(self):
         module=material_reader(SKILL)
         with tempfile.TemporaryDirectory() as tmp:
@@ -273,6 +333,59 @@ class WorkflowTests(unittest.TestCase):
             final = json.loads((out / 'comparison.json').read_text(encoding='utf-8'))
             self.assertEqual(final['status'], 'partial')
             self.assertEqual(len(final['coverage']), 4)
+
+    def test_serial_review_skips_preserved_general_absence_only(self):
+        module = material_reader(SKILL)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            template, template_extract = pdf_fixture(root, 'template', pages=[
+                (2, '合同协议书'), (3, '详见通用合同条款'), (4, '专用合同条款'), (5, '附件二：材料表'),
+            ])
+            contract, contract_extract = pdf_fixture(root, 'contract')
+            out = root/'out'
+            out.mkdir()
+            args = SimpleNamespace(template=template, contract=contract, out=out, skill=SKILL)
+            reviewed = []
+            skipped = []
+
+            async def invoke(message):
+                if not reviewed:
+                    self.assertIn('准备', message)
+                    scopes = out/'scopes'
+                    scopes.mkdir()
+                    # 用同源提取重建模板目录，复现真实运行的降级路径。
+                    write_json(scopes/'template.json', scope_with_cross_component_overlap(module, template_extract))
+                    write_json(out/'material-inputs.json', {'template': {'extraction': str(template_extract)}})
+                    write_json(scopes/'contract.json', scope_for(module, contract_extract))
+                    module.build(contract_extract, out/'materials/contract', scopes/'contract.json')
+                    reviewed.append('prepare')
+                else:
+                    key, component = [('agreement', '协议书'), ('special', '专用条款'),
+                                      ('attachments', '附件')][len(reviewed) - 1]
+                    self.assertIn(f'本阶段只审查{component}', message)
+                    folder = out/'review_sections'/key
+                    write_json(folder/'comparison.json', {
+                        'schema_version': '1.0', 'status': 'complete', 'differences': [],
+                        'pending': [], 'exclusions': [], 'attachment_mapping': [],
+                        'coverage': [{'component': component, 'description': '阶段完成'}],
+                    })
+                    reviewed.append(key)
+                return SimpleNamespace(to_dict=lambda: {'content': 'completed'})
+
+            def log(step, message, event, level='INFO', **fields):
+                self.assertNotIn('合同章只有引用', message + str(fields))
+                if event == 'structured.stage_skipped':
+                    skipped.append(fields)
+
+            asyncio.run(review(invoke, 'task', args, log))
+            self.assertEqual(reviewed, ['prepare', 'agreement', 'special', 'attachments'])
+            self.assertEqual(skipped, [{'component': '通用条款', 'reason_code': 'body_unavailable',
+                                        'absence_source': 'preserved_scope'}])
+            final = json.loads((out/'comparison.json').read_text(encoding='utf-8'))
+            self.assertEqual(final['status'], 'partial')
+            general = next(row for row in final['coverage'] if row['component'] == '通用条款')
+            self.assertEqual(general['source_scope']['template'][0]['status'], '仅引用')
+            self.assertEqual(final['differences'], [])
 
     def test_staged_reading_and_reverse_delivery(self):self.exercise()
     def test_incomplete_search_receipt_rejected(self):self.exercise(True)
