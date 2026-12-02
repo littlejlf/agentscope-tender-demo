@@ -73,7 +73,7 @@ python <Skill>/scripts/review_materials.py --package <对方正式材料目录> 
 
 reverse_checks.json中每个原增删候选及最终新增增删候选保留：id、side（template/contract）、component、searched_nodes（该侧组成全部节点id）、decision（confirmed/withdrawn/unresolved）、reason、searches（脚本实际返回的JSON回执）。撤销的候选也保留记录，不覆盖原合并快照。
 
-宿主核验来源摘要、目录范围、回执是否与实际检索一致；确认增删时对应范围必须完整。这个校验不能证明查询选词足够全面或语义对应正确，仍需Agent回读判断。范围不完整、仅引用/标题不足以支持正文缺失时，记录具体缺口，不给确定增删。
+宿主核验来源摘要、目录范围和检索回执。正文条款的增删需要核实对应正文范围。附件增减需要核实对应附件清单，归属已确认且无缺页的实际标题页可以参与清单核查。发现目录漏纳续文时，回读全文核实边界。仅有引用、清单范围未确认或存在未核实缺页时，记录具体缺口。Agent须回读上下文判断用途是否对应。
 
 ## 5. 迁移与日志
 

@@ -161,13 +161,21 @@ def validate_reverse(out, module, indices, before, after, checks_rows=None):
         check=by_id.get(ident,{})
         side='template' if record['kind'] in ('clause_added','attachment_added') else 'contract'
         component=record['component'];index=indices[side]
-        targets={n['id'] for n in index['nodes'] if n['component']==component}
+        nodes = [node for node in index['nodes'] if node['component'] == component]
+        targets = {node['id'] for node in nodes}
         if check.get('side')!=side or check.get('component')!=component or not check.get('reason'):
             raise ValueError('新增删除反向核查方向或依据缺失')
         if set(check.get('searched_nodes',[]))!=targets or not check.get('searches'):
             raise ValueError('新增删除未核查对方对应组成完整范围')
         if ident in finals:
-            if check.get('decision')!='confirmed' or not targets or any(n['status']!='正文已提取' for n in index['nodes'] if n['id'] in targets):
+            # 实际附出的标题页能证明附件身份。缺页或仅引用仍不足以核对清单边界。
+            allowed_statuses = {'正文已提取'}
+            if record['kind'] in ('attachment_added', 'attachment_missing') and component == '附件':
+                allowed_statuses.add('仅标题')
+            if (check.get('decision') != 'confirmed' or not index.get('confirmed') or not nodes
+                    or any(node['status'] not in allowed_statuses or node.get('missing_pages') for node in nodes)
+                    or any(entry['component'] == component and entry['status'] == '未确认'
+                           for entry in index.get('unavailable', []))):
                 raise ValueError('范围不完整或未核实的新增删除不能作为确定差异')
         elif check.get('decision') not in ('withdrawn','unresolved'):
             raise ValueError('撤回或未解决的原候选缺少记录')
@@ -447,7 +455,7 @@ async def _review(invoke, task, args, log, repair=None):
             message = f'''本阶段只审查{component}。阅读材料路径和模式见 {out/'materials-state.json'}。
 先读各侧目录，再读该组成正文。若某侧目录路径为空，直接使用任务中的原件路径和Skill工具补读该侧，不因目录缺失停止整组。confirmed=false时从全文.md、候选标题和原页号自主查找该组成，记录归属缺口。
 协议书完整核查并回读重点清单。协议书只比较引用文字，整份附件增减与附件表格字段交给附件阶段。
-附件逐份核清单，表格仅比较字段名。通用条款已核实未附正文时记录覆盖缺口后结束该组成。
+附件逐份核清单，表格仅比较字段名。实际附出的空白表或仅标题的保函仍计入清单。清单核实后，无同用途对应项时逐份写 attachment_added 或 attachment_missing 候选到 differences，供反向阶段核查。担保约定为“不要求”或“/”不取消清单差异。回读全文中节点首尾相邻块，避免截掉续文。附件正文缺口另记 coverage/pending。只有清单边界、归属或用途对应本身不明确时，才将附件增减列为待核。通用条款已核实未附正文时记录覆盖缺口后结束该组成。
 先应用模板下划线和语义填写排除，再比固定内容。纯全半角、无影响的纯编号、同格换行均忽略。
 新增删除留给反向阶段核实。写 {folder/'comparison.json'}，用1.0五数组，本阶段id以{key}-开头。
 coverage声明component={component}，记录范围、已核实部分及缺口。及时保存，完成后回读。'''

@@ -144,7 +144,7 @@ class EvidenceTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
-    def exercise(self, bad_receipt=False, partial=False):
+    def exercise(self, bad_receipt=False, partial=False, attachment_status=None):
         module=material_reader(SKILL)
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);template,te=pdf_fixture(root,'template');contract,ce=pdf_fixture(root,'contract')
@@ -158,24 +158,32 @@ class WorkflowTests(unittest.TestCase):
                     for role,extract in [('template',te),('contract',ce)]:
                         declared=scope_for(module,extract)
                         if partial and role=='template':declared['nodes'][0]['status']='提取不完整'
+                        if attachment_status and role == 'template':
+                            declared['nodes'][-1]['status'] = attachment_status
                         scope=root/(role+'-scope.json');write_json(scope,declared);module.build(extract,out/'materials'/role,scope)
                 elif len(calls)<=5:
                     key,component=(('agreement','协议书'),('general','通用条款'),('special','专用条款'),('attachments','附件'))[len(calls)-2]
                     data={'schema_version':'1.0','status':'complete','differences':[],'pending':[],'exclusions':[],'attachment_mapping':[],'coverage':[{'component':component,'description':'已核该组成'}]}
-                    if component=='协议书':
-                        row=report('','确实新增的文字')['differences'][0];row.update(id='agreement-D1',component=component,kind='clause_added');data['differences']=[row]
+                    if component == ('附件' if attachment_status else '协议书'):
+                        row = report('', '确实新增的文字')['differences'][0]
+                        row.update(id=f'{key}-D1', component=component,
+                                   kind='attachment_added' if attachment_status else 'clause_added')
+                        data['differences'] = [row]
                     write_json(out/'review_sections'/key/'comparison.json',data)
                 else:
-                    receipt=module.search(out/'materials/template','确实新增的文字','协议书')
+                    component = '附件' if attachment_status else '协议书'
+                    key = 'attachments' if attachment_status else 'agreement'
+                    receipt=module.search(out/'materials/template','确实新增的文字',component)
                     if bad_receipt:receipt['hits']=[{'fake':True}]
-                    write_json(out/'reverse_checks.json',{'checks':[{'id':'agreement-D1','side':'template','component':'协议书','searched_nodes':['part2'],'decision':'confirmed','reason':'完整回读对应节点后核定','searches':[receipt]}]})
+                    write_json(out/'reverse_checks.json',{'checks':[{'id':f'{key}-D1','side':'template','component':component,'searched_nodes':['part5' if attachment_status else 'part2'],'decision':'confirmed','reason':'完整回读对应节点后核定','searches':[receipt]}]})
                 return Response()
             async def run():return await review(invoke,'task',args,lambda *a,**k:logs.append((a,k)))
             asyncio.run(run())
             self.assertEqual(len(calls),6)
             final=json.loads((out/'comparison.json').read_text(encoding='utf-8'))
-            self.assertEqual(len(final['differences']),0 if bad_receipt or partial else 1)
-            self.assertEqual(len(final['pending']),1 if bad_receipt or partial else 0)
+            pending = bad_receipt or partial or attachment_status in ('仅引用', '提取不完整')
+            self.assertEqual(len(final['differences']), 0 if pending else 1)
+            self.assertEqual(len(final['pending']), 1 if pending else 0)
             state=json.loads((out/'structured-run.json').read_text(encoding='utf-8'))
             self.assertEqual(state['status'],'partial')
             self.assertTrue(all('stage_elapsed_ms' in d for d in state['stage_details']))
@@ -266,6 +274,11 @@ class WorkflowTests(unittest.TestCase):
     def test_staged_reading_and_reverse_delivery(self):self.exercise()
     def test_fabricated_search_receipt_rejected(self):self.exercise(True)
     def test_partial_range_cannot_confirm_addition(self):self.exercise(partial=True)
+
+    def test_attachment_presence_can_use_title_only_nodes(self):
+        for status in ('仅标题', '仅引用', '提取不完整'):
+            with self.subTest(status=status):
+                self.exercise(attachment_status=status)
 
     def test_global_model_budget_stops_and_logs_without_secret(self):
         import autonomous_compare
