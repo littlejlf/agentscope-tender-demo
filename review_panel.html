@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>合同对比工作台</title>
+<style>
+:root{font:15px/1.55 "Microsoft YaHei UI",sans-serif;color:#182827;background:#f3f6f2;--green:#13483f;--border:#dce6df}
+*{box-sizing:border-box}body{margin:0}header{background:#103a34;color:#fff;padding:36px max(24px,calc((100% - 1190px)/2));border-bottom:4px solid #9bc8af}h1,h2,p{margin:0}h1{font-size:30px;letter-spacing:.07em}header p{color:#c5ded5;margin-top:5px}main{max-width:1238px;margin:auto;padding:28px 24px;display:grid;grid-template-columns:minmax(255px,310px) minmax(0,1fr);gap:22px;align-items:start}.stack{display:grid;gap:20px}.card{background:white;border:1px solid var(--border);border-radius:14px;padding:20px;min-width:0}h2{font-size:18px;margin-bottom:12px}label{display:block;font-size:13px;font-weight:600;margin:12px 0 5px}input,select,button{font:inherit}input,select{width:100%;padding:9px 10px;border:1px solid #b9ccc3;border-radius:7px;background:white;color:inherit}button{border:0;border-radius:7px;cursor:pointer;padding:8px 12px}button:disabled{opacity:.55;cursor:wait}.primary{background:var(--green);color:white;width:100%;margin-top:14px}.secondary{background:#e8f1eb;color:var(--green)}.muted{color:#4c645d;font-size:13px;overflow-wrap:anywhere}.status{margin-top:10px}.error{color:#a22929}.toolbar{display:flex;align-items:start;justify-content:space-between;gap:10px}.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:17px 0}.metrics button{background:#edf4ef;padding:12px;color:var(--green);text-align:left;border:1px solid transparent}.metrics [aria-pressed=true]{border-color:#26785f;background:#deeee4}.metrics strong{display:block;font-size:24px}.controls{display:flex;gap:10px;align-items:center}.controls select{max-width:130px}details{border-bottom:1px solid var(--border);padding:12px 0;overflow-wrap:anywhere}summary{cursor:pointer;font-weight:600}summary span{font-size:12px;color:var(--green);margin-right:8px}.quotes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:10px}.quote{background:#f2f6f3;border-radius:8px;padding:10px;white-space:pre-wrap;overflow-wrap:anywhere}.quote strong{display:block;font-size:12px;color:#375c53;margin-bottom:4px}.desc{margin:8px 0}.empty{padding:22px 0}.stamp{background:#f4ecd8;color:#6d4c10;padding:3px 8px;border-radius:20px;font-size:12px;white-space:nowrap}.stamp.ok{background:#e3f2e7;color:#23583f}[hidden]{display:none!important}@media(max-width:760px){main{grid-template-columns:1fr;padding:15px}.quotes{grid-template-columns:1fr}}
+</style>
+<header><h1>合同对比工作台</h1><p>招标模板与合同审查</p></header>
+<main>
+<aside class="stack">
+<section class="card"><h2>发起比对</h2>
+<form id="form"><label for="template">招标文件路径</label><input id="template" required placeholder="粘贴本机文件的完整路径">
+<label for="contract">合同文件路径</label><input id="contract" required placeholder="粘贴本机文件的完整路径">
+<button class="primary" id="start">开始比对</button></form>
+<p id="job" class="muted status" role="status"></p></section>
+<section class="card"><div class="toolbar"><h2>历史报告</h2><button class="secondary" id="refresh">刷新</button></div>
+<label for="history">运行目录</label><select id="history"></select><p class="muted status" id="directory"></p></section>
+</aside>
+<section class="card"><div class="toolbar"><h2>审查结果</h2><span id="state" class="stamp" hidden></span></div>
+<p id="message" class="muted" role="status"></p>
+<div id="viewer" hidden>
+<div class="metrics" id="metrics" aria-label="报告分类"></div>
+<div class="controls"><input id="query" aria-label="搜索报告" placeholder="搜索条款、引文或编号"><select id="component" aria-label="合同组成"><option value="">全部组成</option><option>协议书</option><option>通用条款</option><option>专用条款</option><option>附件</option></select><button id="download" class="secondary">导出 JSON</button></div>
+<div id="results"></div><details id="coverage"><summary>审查覆盖与限制</summary><div></div></details>
+</div></section>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const groups = {differences:'确认差异', pending:'待核对', exclusions:'已排除'};
+const locations = {page:'PDF 页',paragraph:'Word 段',block:'块',section:'章节',md_line:'MD 行'};
+let report, selected = 'differences', current = '', reportRequest = 0, activeJob;
+const make = (tag, text, cls) => Object.assign(document.createElement(tag), {textContent:text,className:cls || ''});
+async function api(path, options) {
+  const response = await fetch(path,options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || '请求失败');
+  return data;
+}
+async function history(preferred) {
+  try {
+    const names = await api('/api/history');
+    el('history').replaceChildren(new Option('选择报告', ''), ...names.map(name => new Option(name,name)));
+    const target = preferred || current || names[0];
+    if (target && names.includes(target)) { el('history').value = target; await load(target); }
+    else el('message').textContent = '选择历史报告，或在左侧发起比对。';
+  } catch(error) { el('message').textContent = error.message; }
+}
+async function load(name) {
+  if (!name) return;
+  const request = ++reportRequest;
+  el('message').textContent = '正在载入报告…';
+  try {
+    const data = await api('/api/report/'+encodeURIComponent(name));
+    if (request !== reportRequest) return;
+    current = name; report = data; el('directory').textContent = name;
+    el('state').hidden = false;
+    el('state').className = report.status === 'complete' ? 'stamp ok' : 'stamp';
+    el('state').textContent = {complete:'已完成',partial:'部分完成'}[report.status] || '状态未知';
+    el('viewer').hidden = false; el('message').textContent = '';
+    const notes = (report.coverage || []).map(row => typeof row === 'string' ? row : [row.component,row.description||row.verified,row.gaps].filter(Boolean).join(' · '));
+    el('coverage').lastElementChild.replaceChildren(...notes.map(note => make('p',note,'muted desc')));
+    render();
+  } catch(error) { if (request === reportRequest) el('message').textContent = error.message; }
+}
+function quote(title, value, location) {
+  const box = make('div','','quote');
+  const pos = Object.entries(location || {}).filter(([key]) => key in locations).map(([key,v]) => locations[key]+' '+v).join(' · ');
+  box.append(make('strong', [title,pos].filter(Boolean).join(' · ')));
+  let body = box;
+  for (const part of String(value || '—').split(/(<\/?u>)/gi)) {
+    if (part.toLowerCase()==='<u>') { body = make('u',''); box.append(body); }
+    else if (part.toLowerCase()==='</u>') body = box;
+    else body.append(document.createTextNode(part));
+  }
+  return box;
+}
+function render() {
+  if (!report) return;
+  el('metrics').replaceChildren(...Object.entries(groups).map(([key,label]) => {
+    const button = make('button',label);
+    button.prepend(make('strong',String((report[key] || []).length)));
+    button.setAttribute('aria-pressed', String(selected === key));
+    button.onclick = () => { selected = key; render(); el('metrics').children[Object.keys(groups).indexOf(key)].focus(); };
+    return button;
+  }));
+  const search = el('query').value.trim().toLowerCase(), component = el('component').value;
+  const rows = (report[selected] || []).filter(row => (!component || row.component === component) &&
+    (!search || JSON.stringify(row).toLowerCase().includes(search)));
+  el('results').replaceChildren(...rows.map(row => {
+    const detail = make('details',''), summary = make('summary',row.clause || row.description || row.reason || row.id || '记录');
+    const description = [row.description || row.reason,row.verification_note].filter(Boolean).join('\n');
+    summary.prepend(make('span',[row.component,row.id].filter(Boolean).join(' · ')));
+    detail.append(summary, make('p',description,'desc'));
+    if (row.template_quote || row.contract_quote || row.candidate_quote || row.template_location || row.contract_location) {
+      const quotes = make('div','','quotes');
+      quotes.append(quote('招标模板',row.template_quote ?? (row.candidate_kind === 'clause_deleted' ? row.candidate_quote : ''),row.template_location),
+                    quote('合同',row.contract_quote ?? (row.candidate_kind === 'clause_added' ? row.candidate_quote : ''),row.contract_location));
+      detail.append(quotes);
+    }
+    return detail;
+  }));
+  if (!rows.length) el('results').append(make('p','没有符合条件的记录。','muted empty'));
+}
+const eventLabels = {'review.received':'校验输入','model.requested':'等待模型响应','tool.started':'正在读取或检索材料','structured.stage_started':'正在分阶段审查','fill_filter.started':'正在核对填写范围','final_review.started':'正在进行交付复核','delivery.completed':'报告已交付'};
+async function poll() {
+  try {
+    const data = await api('/api/job/'+activeJob);
+    if (data.code === null) {
+      el('job').textContent = (eventLabels[data.event] || '比对进行中') + ' · ' + data.directory;
+      setTimeout(poll,3000);
+      return;
+    }
+    el('job').textContent = data.code === 0 ? '比对进程已结束 · '+data.directory : '比对未完成（退出码 '+data.code+'），请查看 '+data.directory+'.console.log';
+    el('start').disabled = false;
+    if (data.code === 0) await history(data.directory);
+  } catch(error) { el('job').textContent = '进度读取失败，将重试。'; setTimeout(poll,5000); }
+}
+el('form').onsubmit = async event => {
+  event.preventDefault();
+  el('start').disabled = true;
+  el('job').textContent = '正在校验文件…';
+  const path = id => el(id).value.trim().replace(/^"(.+)"$/, '$1');
+  try {
+    const data = await api('/api/job',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({template:path('template'),contract:path('contract')})});
+    activeJob = data.id;
+    await poll();
+  } catch(error) { el('job').textContent = error.message; el('start').disabled = false; }
+};
+el('history').onchange = event => load(event.target.value);
+el('refresh').onclick = () => history();
+el('query').oninput = el('component').onchange = render;
+el('download').onclick = () => {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));
+  const link = make('a',''); link.href = url; link.download = current+'-comparison.json'; link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+};
+history();
+</script>
+</html>
