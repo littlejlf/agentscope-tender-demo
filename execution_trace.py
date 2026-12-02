@@ -5,6 +5,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import re
 
+DEFAULT_SHELL_TIMEOUT_SECONDS = 100
+
 
 _STAGE = ContextVar('review_stage', default='review')
 _SCRIPT = re.compile(r'(?<![\w.\-])(?:pdf_extract\.py|word_extract\.py|review_materials\.py)(?![\w.\-])', re.I)
@@ -78,7 +80,7 @@ def tool_metadata(name, inputs):
     if not isinstance(text, str):
         return {}
     result = {}
-    timeout = inputs.get('timeout', 300)
+    timeout = inputs.get('timeout', DEFAULT_SHELL_TIMEOUT_SECONDS if field == 'command' else 300)
     if type(timeout) in (int, float) and 0 < timeout <= 1_000_000:
         result['tool_timeout_ms'] = max(1, int(timeout * 1000))
     if field == 'command':

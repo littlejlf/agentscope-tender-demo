@@ -26,6 +26,21 @@ class ExecutionTraceTests(unittest.TestCase):
         self.assertEqual(list(child_timings(child)), [{'child_event': 'materials.searched', 'child_level': 'INFO',
                                                      'child_trace': '0123456789ab', 'child_elapsed_ms': 42}])
 
+    def test_shell_default_timeout_matches_tool_trace(self):
+        from agentscope.tool import ToolResponse
+        from unittest.mock import AsyncMock
+        from shell_tool import execute_shell_command
+
+        result = ToolResponse(content=[])
+        with patch('shell_tool.sdk_execute_shell_command', new=AsyncMock(return_value=result)) as sdk:
+            self.assertIs(asyncio.run(execute_shell_command('dir')), result)
+            sdk.assert_awaited_once_with(command='dir', timeout=100)
+            self.assertEqual(tool_metadata('execute_shell_command', {'command': 'dir'})['tool_timeout_ms'], 100000)
+            asyncio.run(execute_shell_command('dir', timeout=15))
+            sdk.assert_awaited_with(command='dir', timeout=15)
+            self.assertEqual(tool_metadata('execute_shell_command',
+                                           {'command': 'dir', 'timeout': 15})['tool_timeout_ms'], 15000)
+
     def test_failure_details_use_safe_categories_and_distinguish_deadline(self):
         from agentscope.tool import ToolResponse
 

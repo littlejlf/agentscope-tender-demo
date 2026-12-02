@@ -132,12 +132,12 @@ attachments 是历史确定性附件核查的显式入口，输出在原件目�
 
 `autonomous_compare.py` 挂载 tender-contract-compare Skill，直接向代理提供两份材料路径。`real_contract_run.py` 的 compare 转入同一入口。输入可为原始 PDF/Word、UTF-8 文本、Markdown 或 Skill 已生成的提取目录；需要提取原件时由代理通过内置执行工具调用 Skill 包内脚本，已有提取结果则直接读取。
 
-当前注册四个工具。Python 工具使用本地执行器，其他三个沿用 AgentScope SDK。
+当前注册四个工具。Python 工具使用本地执行器，Shell 沿用 AgentScope SDK 并使用项目配置的默认时限，文件读写沿用 SDK。
 
 | 内置工具 | 用途 |
 | --- | --- |
 | view_text_file | 读取 Skill、规则说明、正文和提取证据，支持按行查看。 |
-| execute_shell_command | 浏览目录、文本检索和运行本机命令。Windows 默认命令解释器为 cmd，可显式选择 PowerShell。 |
+| execute_shell_command | 浏览目录、文本检索和运行本机命令。Windows 默认命令解释器为 cmd，可显式选择 PowerShell。单次调用默认时限为 100 秒，日志记录 `tool_timeout_ms`。 |
 | execute_python_code | 按需执行 Python。stdout 和 stderr 写入临时文件，避免管道积压。仍用 `tool.completed`、`tool.timeout` 和 `tool.cancelled` 追踪退出及耗时。 |
 | write_text_file | 直接写出 comparison.json 等结果文件。 |
 
