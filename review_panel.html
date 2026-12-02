@@ -64,9 +64,13 @@ async function load(name) {
     render();
   } catch(error) { if (request === reportRequest) el('message').textContent = error.message; }
 }
-function quote(title, value, location) {
+function quote(title, value, location, missingAttachment = false) {
   const box = make('div','','quote');
-  const pos = Object.entries(location || {}).filter(([key]) => key in locations).map(([key,v]) => locations[key]+' '+v).join(' · ');
+  if (missingAttachment) {
+    box.append(make('strong',title));
+    return box;
+  }
+  const pos = Object.entries(location || {}).filter(([key,v]) => key in locations && v != null && v !== '' && (key !== 'paragraph' || Number.isInteger(v))).map(([key,v]) => locations[key]+' '+v).join(' · ');
   box.append(make('strong', [title,pos].filter(Boolean).join(' · ')));
   let body = box;
   for (const part of String(value || '—').split(/(<\/?u>)/gi)) {
@@ -95,8 +99,8 @@ function render() {
     detail.append(summary, make('p',description,'desc'));
     if (row.template_quote || row.contract_quote || row.candidate_quote || row.template_location || row.contract_location) {
       const quotes = make('div','','quotes');
-      quotes.append(quote('招标模板',row.template_quote ?? (row.candidate_kind === 'clause_deleted' ? row.candidate_quote : ''),row.template_location),
-                    quote('合同',row.contract_quote ?? (row.candidate_kind === 'clause_added' ? row.candidate_quote : ''),row.contract_location));
+      quotes.append(quote('招标模板',row.template_quote ?? (row.candidate_kind === 'clause_deleted' ? row.candidate_quote : ''),row.template_location,row.kind === 'attachment_added' && selected === 'differences'),
+                    quote('合同',row.contract_quote ?? (row.candidate_kind === 'clause_added' ? row.candidate_quote : ''),row.contract_location,row.kind === 'attachment_missing' && selected === 'differences'));
       detail.append(quotes);
     }
     return detail;

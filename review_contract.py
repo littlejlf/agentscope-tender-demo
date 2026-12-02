@@ -9,7 +9,7 @@ differences每条必须有唯一非空id、component（协议书/通用条款/�
 kind（fixed_change/clause_added/clause_deleted/attachment_added/attachment_missing/attachment_field_changed）、
 clause、template_location、contract_location、template_quote、contract_quote、description。
 位置使用对象，可用page（PDF物理页）、paragraph、table、cell、section、absence_evidence等字段；
-整份新增或删除时缺失一侧仍提供合同范围核对依据，不虚构页码。引文和说明用字符串。
+整份新增或删除时缺失一侧仍提供合同范围核对依据，不虚构页码。引文和说明用字符串。 整份附件缺失的一侧，quote 字段填空字符串，在对应 location 的 absence_evidence 写实际附件清单、核查范围和结果。将其他附件的关键词命中保留在反查回执中。
 pending每条有唯一非空id及description，并尽可能保留双方位置和引文。
 没有内容的数组使用[]。不要读取或寻找测试答案。"""
 REPORT_FORMAT_INSTRUCTION = REPORT_INSTRUCTION

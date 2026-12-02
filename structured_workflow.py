@@ -204,6 +204,12 @@ def normalize_attachments(report, module, indices):
             audit.append({'action': 'attachment_component', 'id': row['id'], 'original': deepcopy(row)})
             row['component'] = '附件'
         side = 'contract' if kind == 'attachment_added' else 'template'
+        if kind in ('attachment_added', 'attachment_missing'):
+            # 整份附件不存在时，缺失侧只保留范围说明，搜索旁证仍可从审计回查。
+            missing_quote = 'template_quote' if side == 'contract' else 'contract_quote'
+            if row[missing_quote]:
+                audit.append({'action': 'clear_missing_attachment_quote', 'id': row['id'], 'original': deepcopy(row)})
+                row[missing_quote] = ''
         block = row[side+'_location'].get('block')
         index = indices[side]
         allowed = {b for n in index['nodes'] if n['component']=='附件' for b in n['block_ids']}
@@ -360,6 +366,8 @@ def reconcile_reverse(out, module, indices, before, after, pending_candidates=No
                                       'original_difference': record})
         audit.append({'action': 'reverse_to_pending', 'id': ident, 'reason': reason})
         result['status'] = 'partial'
+    result, final_audit = normalize_attachments(result, module, indices)
+    audit.extend(final_audit)
     validate_report(result)
     return result, audit
 
