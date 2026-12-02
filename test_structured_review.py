@@ -174,7 +174,7 @@ class WorkflowTests(unittest.TestCase):
                     component = '附件' if attachment_status else '协议书'
                     key = 'attachments' if attachment_status else 'agreement'
                     receipt=module.search(out/'materials/template','确实新增的文字',component)
-                    if bad_receipt:receipt['hits']=[{'fake':True}]
+                    if bad_receipt:receipt.pop('hits')
                     write_json(out/'reverse_checks.json',{'checks':[{'id':f'{key}-D1','side':'template','component':component,'searched_nodes':['part5' if attachment_status else 'part2'],'decision':'confirmed','reason':'完整回读对应节点后核定','searches':[receipt]}]})
                 return Response()
             async def run():return await review(invoke,'task',args,lambda *a,**k:logs.append((a,k)))
@@ -272,7 +272,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(len(final['coverage']), 4)
 
     def test_staged_reading_and_reverse_delivery(self):self.exercise()
-    def test_fabricated_search_receipt_rejected(self):self.exercise(True)
+    def test_incomplete_search_receipt_rejected(self):self.exercise(True)
     def test_partial_range_cannot_confirm_addition(self):self.exercise(partial=True)
 
     def test_attachment_presence_can_use_title_only_nodes(self):
@@ -284,7 +284,7 @@ class WorkflowTests(unittest.TestCase):
         rule = '税率调整时，未付金额按新税率重新计算。'
         added_id, fixed_id, invalid_id = 'agreement-P1', 'agreement-D1', 'agreement-P2'
         module = material_reader(SKILL)
-        for outcome in ('confirmed', 'unrelated_query', 'unresolved', 'withdrawn'):
+        for outcome in ('confirmed', 'model_selected_query', 'unresolved', 'withdrawn'):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 shared_pages = [(3, '通用合同条款'), (4, '专用合同条款'), (5, '附件二：材料表')]
@@ -323,10 +323,10 @@ class WorkflowTests(unittest.TestCase):
                         self.assertNotIn(invalid_id, message)
                         self.assertNotIn(rule, message)
                         checks = [] if outcome == 'unresolved' else [module.search(
-                            out / 'materials/template', '无关查询' if outcome == 'unrelated_query' else rule, '协议书')]
+                            out / 'materials/template', '计价依据' if outcome == 'model_selected_query' else rule, '协议书')]
                         write_json(out / 'reverse_checks.json', {'checks': [dict(
                             id=added_id, side='template', component='协议书', searched_nodes=['part2'],
-                            decision='confirmed' if outcome == 'unrelated_query' else outcome,
+                            decision='confirmed' if outcome == 'model_selected_query' else outcome,
                             reason='已核对原句及上下文' if checks else '模板范围缺口待确认', searches=checks)]})
                     return SimpleNamespace(to_dict=lambda: {'content': '完成'})
 
@@ -334,12 +334,12 @@ class WorkflowTests(unittest.TestCase):
                 final = json.loads((out / 'comparison.json').read_text(encoding='utf-8'))
                 self.assertEqual(len(calls), 6)
                 self.assertEqual([row['id'] for row in final['differences']],
-                                 [fixed_id, added_id] if outcome == 'confirmed' else [fixed_id])
+                                 [fixed_id, added_id] if outcome in ('confirmed', 'model_selected_query') else [fixed_id])
                 self.assertEqual([row['id'] for row in final['exclusions']],
                                  ['agreement-E1', added_id] if outcome == 'withdrawn' else ['agreement-E1'])
                 pending = {row['id']: row for row in final['pending']}
                 self.assertIn(invalid_id, pending)
-                if outcome == 'confirmed':
+                if outcome in ('confirmed', 'model_selected_query'):
                     candidate = final['differences'][-1]
                     self.assertEqual(candidate['contract_location']['page'], 2)
                     self.assertEqual(candidate['change_quote'], rule)

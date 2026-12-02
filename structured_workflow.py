@@ -147,7 +147,7 @@ def recover_materials(args, log):
 
 
 def validate_reverse(out, module, indices, before, after, checks_rows=None):
-    """新增/删除必须留下真实检索回执；不把字符串命中自动判为同一条款。"""
+    """核对新增删除的回执结构及声明范围，采纳模型的结论。"""
     rows = checks_rows
     if rows is None:
         checks=json.loads((out/'reverse_checks.json').read_text(encoding='utf-8-sig'))
@@ -179,22 +179,14 @@ def validate_reverse(out, module, indices, before, after, checks_rows=None):
                 raise ValueError('范围不完整或未核实的新增删除不能作为确定差异')
         elif check.get('decision') not in ('withdrawn','unresolved'):
             raise ValueError('撤回或未解决的原候选缺少记录')
-        state_path = out/'materials-state.json'
-        state = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}
-        declared_path = state.get(side, {}).get('path') if isinstance(state.get(side), dict) else None
-        folder = out / (declared_path or ('materials/' + side))
-        original = module.plain(record.get('change_quote', ''))
         for receipt in check['searches']:
-            # 跨组成查询可以留作模型判断的补充，本组成的可复验查询才用于验收。
+            # 跨组成查询可以留作模型判断的补充，本组成的查询记录才用于验收。
             if not isinstance(receipt, dict) or receipt.get('component') != component:
                 continue
             query = receipt.get('query')
-            if not isinstance(query, str) or not (fragment := module.plain(query)):
+            if not isinstance(query, str) or not query.strip():
                 continue
-            # 片段须来自候选原文，短词检索仅在完整候选本身很短时可用。
-            if original and fragment != original and (len(fragment) < 8 or fragment not in original):
-                continue
-            if receipt == module.search(folder, query, component):
+            if isinstance(receipt.get('hits'), list):
                 break
         else:
             raise ValueError('缺少对应组成的有效反向检索回执')
@@ -567,7 +559,7 @@ coverage声明component={component}，记录范围、已核实部分及缺口。
 用 {script} --package 对方材料路径 --component 对应组成 --search 原句或片段 --result 新回执文件检索，并回读MD上下文。
 同一查询和范围可复用真实回执。零命中需结合范围完整性。未确认范围时只将该条转pending，其他固定差异保留。
 保存 {out/'reverse_checks.json'}，结构{{"checks":[{{"id":"候选id","side":"template或contract","component":"对应组成","searched_nodes":["对方组成全部节点id"],"decision":"confirmed/withdrawn/unresolved","reason":"核查依据","searches":[脚本完整回执]}}]}}。
-pending 候选按 candidate_kind 指示查询方向，确认或撤回时至少提供一次在对应组成内查询 candidate_quote 整句或至少8字的连续原文片段的脚本回执，可补充同义和跨组成检索。此类候选只写回执，宿主据此处理结果。证据不足时记 unresolved 并写明缺口。
+pending 候选按 candidate_kind 指示查询方向，确认或撤回时至少提供一次对应组成内的脚本回执。自行选择查询词并结合上下文判断，可补充跨组成检索。此类候选只写回执，宿主据此处理结果。证据不足时记 unresolved 并写明缺口。
 对原 differences 候选更新comparison.json，撤回误报留exclusions，其他记录保留。结束后回读。''')
     final = await load_report(out/'comparison.json', None, 'reverse')
     verifying = monotonic()

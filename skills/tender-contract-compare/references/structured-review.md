@@ -67,7 +67,7 @@ confirmed-evidence/仅确认节点的过滤证据
 
 每项独立变化单列。可定位的疑似正文增删，在 `pending` 保留 `id`、`description`、`component`、`clause`、`candidate_kind`（`clause_added` 或 `clause_deleted`）、`candidate_quote`（本条变化的实际原句）及原句所在侧的 `contract_location.block` 或 `template_location.block`。普通待核项可照常撰写。宿主只受理在对应组成正文块中找到的候选原句，并与 `differences` 的增删候选在同一阶段核查。
 
-对这类待核候选，Agent 在 `reverse_checks.json` 用原编号填写回执。确认或撤回时至少提供一次对应组成内的真实回执，查询词可为 `candidate_quote` 整句或至少 8 个规范化字符的连续原文片段，跨组成检索可作为补充，结合必要的同义检索和上下文判断。宿主根据回执把确认项移入 `differences`、撤回项移入 `exclusions`。选择 `unresolved` 时，说明证据缺口，宿主将理由写入原待核项的 `verification_note`。缺少有效回执时也保留原待核记录。
+对这类待核候选，Agent 在 `reverse_checks.json` 用原编号填写回执。确认或撤回时至少提供一次对应组成内的真实回执，查询词由 Agent 自行选择。跨组成检索可作为补充，结合命中位置和上下文给出判断。宿主根据回执把确认项移入 `differences`、撤回项移入 `exclusions`。选择 `unresolved` 时，说明证据缺口，宿主将理由写入原待核项的 `verification_note`。缺少有效回执时也保留原待核记录。
 
 ```text
 python <Skill>/scripts/review_materials.py --package <对方正式材料目录> --component 专用条款 --search <原句或关键词> --result <新检索回执.json>
