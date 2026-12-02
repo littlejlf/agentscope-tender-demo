@@ -161,8 +161,8 @@ class WorkflowTests(unittest.TestCase):
                         if attachment_status and role == 'template':
                             declared['nodes'][-1]['status'] = attachment_status
                         scope=root/(role+'-scope.json');write_json(scope,declared);module.build(extract,out/'materials'/role,scope)
-                elif len(calls)<=5:
-                    key,component=(('agreement','协议书'),('general','通用条款'),('special','专用条款'),('attachments','附件'))[len(calls)-2]
+                elif not message.startswith('候选在 '):
+                    key,component=(('agreement','协议书'),('general','通用条款'),('special','专用条款'),('attachments','附件'))[sum(m.startswith('本阶段只审查') for m in calls)-1]
                     data={'schema_version':'1.0','status':'complete','differences':[],'pending':[],'exclusions':[],'attachment_mapping':[],'coverage':[{'component':component,'description':'已核该组成'}]}
                     if component == ('附件' if attachment_status else '协议书'):
                         row = report('', '确实新增的文字')['differences'][0]
@@ -175,7 +175,7 @@ class WorkflowTests(unittest.TestCase):
                     key = 'attachments' if attachment_status else 'agreement'
                     receipt=module.search(out/'materials/template','确实新增的文字',component)
                     if bad_receipt:receipt.pop('hits')
-                    write_json(out/'reverse_checks.json',{'checks':[{'id':f'{key}-D1','side':'template','component':component,'searched_nodes':['part5' if attachment_status else 'part2'],'decision':'confirmed','reason':'完整回读对应节点后核定','searches':[receipt]}]})
+                    write_json(out/'review_sections'/key/'reverse_checks.json',{'checks':[{'id':f'{key}-D1','side':'template','component':component,'searched_nodes':['part5' if attachment_status else 'part2'],'decision':'confirmed','reason':'完整回读对应节点后核定','searches':[receipt], 'evidence': {'clause': '反查修正标题', 'template_location': {'page': 2}}}]})
                 return Response()
             async def run():return await review(invoke,'task',args,lambda *a,**k:logs.append((a,k)))
             asyncio.run(run())
@@ -184,6 +184,9 @@ class WorkflowTests(unittest.TestCase):
             pending = bad_receipt or partial or attachment_status in ('仅引用', '提取不完整')
             self.assertEqual(len(final['differences']), 0 if pending else 1)
             self.assertEqual(len(final['pending']), 1 if pending else 0)
+            if not pending:
+                self.assertEqual(final['differences'][0]['clause'], '反查修正标题')
+                self.assertEqual(final['differences'][0]['template_location'], {'page': 2})
             state=json.loads((out/'structured-run.json').read_text(encoding='utf-8'))
             self.assertEqual(state['status'],'partial')
             self.assertTrue(all('stage_elapsed_ms' in d for d in state['stage_details']))
@@ -303,9 +306,9 @@ class WorkflowTests(unittest.TestCase):
                             scope = root / f'{role}-scope.json'
                             write_json(scope, scope_for(module, extraction))
                             module.build(extraction, out / 'materials' / role, scope)
-                    elif len(calls) <= 5:
+                    elif not message.startswith('候选在 '):
                         key, component = (('agreement', '协议书'), ('general', '通用条款'),
-                                          ('special', '专用条款'), ('attachments', '附件'))[len(calls) - 2]
+                                          ('special', '专用条款'), ('attachments', '附件'))[sum(m.startswith('本阶段只审查') for m in calls)-1]
                         stage = empty_report('已核该组成', component)
                         if key == 'agreement':
                             stage['differences'] = [dict(report(template_line, contract_line)['differences'][0],
@@ -319,15 +322,19 @@ class WorkflowTests(unittest.TestCase):
                                                                candidate_quote='来源正文中不存在')]
                         write_json(out / 'review_sections' / key / 'comparison.json', stage)
                     else:
+                        self.assertEqual(len(calls), 3)
+                        self.assertTrue(calls[-2].startswith('本阶段只审查协议书'))
                         self.assertIn(added_id, message)
                         self.assertNotIn(invalid_id, message)
                         self.assertNotIn(rule, message)
                         checks = [] if outcome == 'unresolved' else [module.search(
                             out / 'materials/template', '计价依据' if outcome == 'model_selected_query' else rule, '协议书')]
-                        write_json(out / 'reverse_checks.json', {'checks': [dict(
+                        write_json(out / 'review_sections/agreement/reverse_checks.json', {'checks': [dict(
                             id=added_id, side='template', component='协议书', searched_nodes=['part2'],
                             decision='confirmed' if outcome == 'model_selected_query' else outcome,
-                            reason='已核对原句及上下文' if checks else '模板范围缺口待确认', searches=checks)]})
+                            reason='已核对原句及上下文' if checks else '模板范围缺口待确认', searches=checks,
+                            evidence={'clause': '签约合同价的新增计价规则', 'template_location': {'page': 2},
+                                      'template_quote': template_line})]})
                     return SimpleNamespace(to_dict=lambda: {'content': '完成'})
 
                 asyncio.run(review(invoke, 'task', args, lambda *a, **k: logs.append((a, k))))
@@ -342,6 +349,8 @@ class WorkflowTests(unittest.TestCase):
                 if outcome in ('confirmed', 'model_selected_query'):
                     candidate = final['differences'][-1]
                     self.assertEqual(candidate['contract_location']['page'], 2)
+                    self.assertEqual(candidate['clause'], '签约合同价的新增计价规则')
+                    self.assertEqual(candidate['template_quote'], template_line)
                     self.assertEqual(candidate['change_quote'], rule)
                     self.assertEqual(candidate['contract_quote'], contract_line)
                     self.assertNotIn(added_id, pending)
