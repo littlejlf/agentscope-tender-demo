@@ -2,6 +2,8 @@
 
 新增分阶段入口[structured_compare.py](structured_compare.py)：双方独立MD目录→协议书/通用/专用/逐份附件审查→新增删除反向检索→范围绑定过滤。PDF保留原物理页注解并提供全文MD行号；Word保留真实段落/单元格。仍使用四个内置工具，不添加条款配对算法。旧入口须传--structured-review才启用，原命令不会自动切换。命令、阶段日志、全流程600轮预算与测试边界见[结构化审查](docs/结构化审查.md)。
 
+准备和各合同组成使用独立上下文，同一组成的初审与即时反查共享记忆。通过 `structured.context_started` 查看新上下文的阶段及名称。阶段间使用本轮落盘结果继续审查。
+
 每次新运行会在结果目录生成 `execution-trace.jsonl`，`run.json` 的 `call_timing_by_stage` 汇总模型审查、格式修复和各内置工具的调用次数与累计耗时。逐条事件可用阶段、模型轮次和工具流水号关联。提示词、命令和原文只记录统计或固定分类标签。字段、级别及排查方式见[调用计时与等待诊断](docs/结构化审查.md#调用计时与等待诊断)。
 
 结构化审查的反向阶段同时接收可定位的增删待核项。INFO 事件 `structured.reverse_candidates` 记录候选数和执行状态，`structured.reverse_reconciled` 汇总确认、撤回和保留待核的数量。逐条理由在报告及反向核查产物中查看。

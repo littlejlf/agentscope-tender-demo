@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import autonomous_compare
-from execution_trace import child_timings, tool_metadata
+from execution_trace import child_timings, current_stage, tool_metadata, trace_stage
 from structured_workflow import empty_report
 
 
@@ -102,3 +102,78 @@ class ExecutionTraceTests(unittest.TestCase):
             self.assertEqual(tool['call']['input']['file_path'], str(source))
             self.assertIn('private-contract-text', str(read_snapshot('tool-000001-result-0001.json')))
             self.assertEqual(read_snapshot('tool-000001-status.json')['status'], 'success')
+
+    def test_structured_context_keeps_only_same_component_tool_history(self):
+        from agentscope.model import ChatResponse
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'source.pdf'
+            source.write_bytes(b'fixture')
+            snippets = {
+                stage: root / f'{stage}.md'
+                for stage in ('prepare', 'agreement', 'general', 'special', 'attachments')
+            }
+            for stage, path in snippets.items():
+                path.write_text(f'fixture-tool-text-{stage}', encoding='utf-8')
+            args = SimpleNamespace(
+                template=source, contract=source, out=root / 'out',
+                skill=Path(__file__).resolve().parent / 'skills/tender-contract-compare',
+                max_iters=20, timeout=30, model='fixture-model',
+                base_url='https://example.invalid', structured_review=True, debug_snapshot=False,
+            )
+            requests = {}
+
+            class Model:
+                stream = False
+
+                def __init__(self, **_):
+                    async def close():
+                        pass
+                    self.client = SimpleNamespace(close=close)
+
+                async def __call__(self, messages, **_):
+                    stage = current_stage()
+                    stage_requests = requests.setdefault(stage, [])
+                    stage_requests.append(json.dumps(messages, ensure_ascii=False))
+                    if stage in snippets and len(stage_requests) == 1:
+                        return ChatResponse(content=[{
+                            'type': 'tool_use', 'id': f'call-{stage}', 'name': 'view_text_file',
+                            'input': {'file_path': str(snippets[stage])},
+                        }])
+                    return ChatResponse(content=[{'type': 'text', 'text': '测试完成'}])
+
+            async def workflow(invoke, task, args, *_):
+                with trace_stage('prepare'):
+                    await invoke(task)
+                for stage in ('agreement', 'general', 'special', 'attachments'):
+                    with trace_stage(stage):
+                        await invoke(f'初审-{stage}')
+                    with trace_stage(stage + '-reverse'):
+                        response = await invoke(f'反查-{stage}')
+                (args.out / 'comparison.json').write_text(
+                    json.dumps(empty_report()), encoding='utf-8',
+                )
+                return response
+
+            console = io.StringIO()
+            with (patch.object(autonomous_compare, 'get_api_key', return_value='fixture-key'),
+                  patch.object(autonomous_compare, 'OpenAIChatModel', Model),
+                  patch('structured_workflow.review', workflow), redirect_stderr(console)):
+                self.assertEqual(asyncio.run(autonomous_compare.run(args)), 0)
+
+            for stage in snippets:
+                self.assertNotIn('fixture-tool-text-', requests[stage][0])
+                self.assertIn(f'fixture-tool-text-{stage}', requests[stage][1])
+                if stage == 'prepare':
+                    continue
+                reverse = requests[f'{stage}-reverse'][0]
+                self.assertIn(f'fixture-tool-text-{stage}', reverse)
+                self.assertNotIn('fixture-tool-text-prepare', reverse)
+                self.assertIn(str(source.name), requests[stage][0])
+                self.assertIn(f'初审-{stage}', reverse)
+            records = [json.loads(line) for line in
+                       (args.out / 'execution-trace.jsonl').read_text(encoding='utf-8').splitlines()]
+            contexts = [row['context'] for row in records if row['event'] == 'structured.context_started']
+            self.assertEqual(contexts, list(snippets))
+            self.assertNotIn('fixture-tool-text-', json.dumps(records) + console.getvalue())
