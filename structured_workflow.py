@@ -501,6 +501,7 @@ async def _review(invoke, task, args, log, repair=None):
 用 {script} --extraction 提取目录 --out 新候选目录，保留正文、表格、下划线、PDF物理页和MD行号。
 优先复用本次输出内摘要已核验的提取结果。需重新提取时先确认合同模板范围，限定实际章节页。
 在 {out/'material-inputs.json'} 尽早登记 {{"template":{{"extraction":"提取目录绝对路径","scope":"范围JSON绝对路径"}},"contract":{{"extraction":"提取目录绝对路径","scope":"范围JSON绝对路径"}}}}，随后分侧补齐。
+登记附件状态前回读原标题所在物理页及下一附件标题或合同模板结束位置。原件只附格式标题且其余区域确实留空的附件（例如履约担保格式、支付担保格式），状态写“仅标题”，范围保留实际标题和对应页，计入清单。仅凭MD正文短或空白不能确认原件留空。原件有空白表格且表头已完整读出时写“正文已提取”；确认有漏页、漏字或表头缺失时写“提取不完整”，另记具体缺口。
 范围JSON写在 {out/'scopes/template.json'} 和 {out/'scopes/contract.json'}，结构{{"confirmed":true,"nodes":[{{"id":"唯一id","title":"实际标题","component":"协议书/通用条款/专用条款/附件","status":"正文已提取/仅标题/仅引用/提取不完整","start":"B000001","end":"B000020","expected_pages":[实际物理页]}}],"unavailable":[{{"component":"通用条款","status":"原件未附","reason":"实际依据"}}]}}。
 先用四组成粗目录，附件逐份列出。细分小节是可选导航，不为细目录反复重试。父子重叠由脚本拆分，跨组成未清时保留候选全文和缺口。
 用 --scope 范围JSON --extraction 原提取目录 --out {out/'materials/template'} 或 {out/'materials/contract'}。
