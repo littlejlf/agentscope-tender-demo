@@ -158,8 +158,8 @@ attachments 是历史确定性附件核查的显式入口，输出在原件目�
 | review.received / review.rejected | INFO 接收输入；ERROR 时检查文件路径、Skill、凭据、输出目录与运行上限。 |
 | agent.ready | INFO 表示 Skill 和内置工具已就绪，附 transport；不代表合同审查已完成。 |
 | model.requested / model.responded / model.failed | INFO 记录请求和返回的工具调用数量；ERROR 保留脱敏 cause_chain、HTTP状态。未获得HTTP状态表示尚无服务端错误响应，不猜测密钥或服务故障。 |
-| tool.started / tool.completed | INFO 记录工具名称、status、exit_code、tool_elapsed_ms。中间件不输出参数和正文。 |
-| tool.failed / tool.timeout / tool.cancelled | ERROR 记录执行失败或超时，INFO 记录取消；回看代理收到的工具诊断，不把工具执行结束当作业务完成。exit_code=-1 是工具未正常结束的内部退出标记，非HTTP状态。 |
+| tool.started / tool.completed | INFO 记录工具名称、阶段、调用编号、耗时和结果长度。Shell 另记录白名单命令名线索和重定向线索。文件读取记录整份或按行读取。中间件只输出脱敏元数据。 |
+| tool.failed / tool.timeout / tool.cancelled | ERROR 记录执行失败或超时，INFO 记录取消；使用 `failure_code` 区分明确超时、输出解码失败、非零退出和其他错误。配置时限后失败但缺少明确回执时保留失败状态，并记录 `deadline_reached=true`。按 `snapshot_ref` 回看本机调用详情。exit_code=-1 是工具未正常结束的内部退出标记，非HTTP状态。 |
 | review.waiting / review.timeout / review.cancelled / review.failed | 每30秒低频等待；ERROR 超时或失败，INFO 取消。已有文件保留，按 trace 回查停止阶段。 |
 | model.closed / model.cleanup_failed | 记录模型连接资源清理完成或失败。 |
 | delivery.completed / delivery.missing | INFO 仅表示代理生成了可读JSON，report_status来自模型；ERROR 表示代理结束后缺少可读结果。均不代表语义准确率已验收。 |

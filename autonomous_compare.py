@@ -18,7 +18,7 @@ from final_review import balance_report_quotes, review_once
 from credentials import get_api_key
 from context_snapshot import ContextSnapshot
 from python_tool import execute_python_code
-from execution_trace import child_timings, current_stage, prompt_stats, tool_metadata
+from execution_trace import child_timings, current_stage, prompt_stats, tool_failure_code, tool_metadata
 from time import monotonic
 from uuid import uuid4
 from datetime import datetime, timezone
@@ -89,12 +89,14 @@ def builtin_toolkit(skill, log, tool_requests=None, snapshot=None):
                   "model_request": tool_requests.pop(call.get("id"), None),
                   **tool_metadata(name, call.get("input"))}
         began, status, exit_code, cause, stack = monotonic(), "success", None, "", ""
-        result_chars = 0
+        result_chars, failure_code = 0, None
         seen_child_events = set()
         snapshot_name = f"tool-{tool_number:06d}"
         if snapshot:
             snapshot.save(snapshot_name + "-request.json", **fields, call=call)
-        log(2, "开始执行内置工具", "tool.started", **fields)
+            if snapshot.available:
+                fields['snapshot_ref'] = f'debug-context/{snapshot_name}'
+        log(2, f"开始执行工具 {name}", "tool.started", **fields)
         try:
             chunk = 0
             async for result in await next_handler(**kwargs):
@@ -110,16 +112,17 @@ def builtin_toolkit(skill, log, tool_requests=None, snapshot=None):
                     match = re.match(r"<returncode>(-?\d+)</returncode>", text)
                     if match:
                         exit_code = int(match[1])
-                        if exit_code != 0:
-                            status = "timeout" if "TimeoutError:" in text else "failed"
+                    code = tool_failure_code(text, int(match[1]) if match else None)
+                    if code:
+                        failure_code = code
+                        status = "timeout" if code == 'reported_timeout' else "failed"
+                    if match:
                         for evidence in child_timings(text[match.end():]):
                             key = tuple(evidence.values())
                             if key not in seen_child_events:
                                 seen_child_events.add(key)
                                 log(2, '工具已返回 Skill 脚本的阶段计时', 'skill.child_event',
                                     evidence['child_level'], **fields, **evidence)
-                    elif text.startswith(("Error:", "FunctionNotFoundError:", "FunctionInactiveError:")):
-                        status = "failed"
                 if result.is_interrupted:
                     status = "cancelled"
                 yield result
@@ -127,20 +130,29 @@ def builtin_toolkit(skill, log, tool_requests=None, snapshot=None):
             status = "cancelled"
             raise
         except Exception as error:
-            status = "failed"
+            status = "timeout" if isinstance(error, TimeoutError) else "failed"
+            failure_code = "raised_timeout" if status == "timeout" else "tool_exception"
             cause = safe_error_chain(error)
             stack = ">".join(f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
                              for frame in traceback.extract_tb(error.__traceback__)[-6:])
             raise
         finally:
+            elapsed_ms = int((monotonic() - began) * 1000)
+            timeout_ms = fields.get('tool_timeout_ms')
+            deadline_reached = bool(status in ('failed', 'timeout') and timeout_ms and elapsed_ms >= timeout_ms)
+            outcome = dict(status=status, exit_code=exit_code, tool_elapsed_ms=elapsed_ms,
+                           result_chars=result_chars, failure_code=failure_code, deadline_reached=deadline_reached)
             if snapshot:
-                snapshot.save(snapshot_name + "-status.json", **fields, status=status, exit_code=exit_code)
-            message = {"success": "内置工具执行结束", "failed": "内置工具执行失败，请回查工具诊断",
-                       "timeout": "内置工具执行超时", "cancelled": "内置工具执行已取消"}[status]
+                snapshot.save(snapshot_name + "-status.json", **fields, **outcome)
+            message = {"success": f"工具 {name} 执行结束",
+                       "failed": f"工具 {name} 执行失败，请回查调用快照",
+                       "timeout": f"工具 {name} 执行超时",
+                       "cancelled": f"工具 {name} 执行已取消"}[status]
+            if status == 'failed' and deadline_reached:
+                message = f"工具 {name} 达到配置时限后失败，未收到明确超时回执"
             log(2, message, "tool.completed" if status == "success" else "tool." + status,
                 "INFO" if status in {"success", "cancelled"} else "ERROR", **fields,
-                status=status, exit_code=exit_code, tool_elapsed_ms=int((monotonic() - began) * 1000),
-                result_chars=result_chars, cause_chain=cause, safe_stack=stack)
+                **outcome, cause_chain=cause, safe_stack=stack)
 
     toolkit.register_middleware(observe_tools)
     return toolkit

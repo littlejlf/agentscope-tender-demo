@@ -11,20 +11,70 @@ import unittest
 from unittest.mock import patch
 
 import autonomous_compare
-from execution_trace import child_timings, current_stage, tool_metadata, trace_stage
+from execution_trace import child_timings, current_stage, tool_metadata, trace_stage, tool_failure_code
 from structured_workflow import empty_report
 
 
 class ExecutionTraceTests(unittest.TestCase):
     def test_metadata_keeps_only_known_labels(self):
         self.assertEqual(tool_metadata('execute_python_code', {'code': 'args = ["/private/review_materials.py", "--search", "secret"]'}),
-                         {'script_hints': 'review_materials.py', 'operation_hint': 'materials.search'})
+                         {'script_hints': 'review_materials.py', 'operation_hint': 'materials.search', 'tool_timeout_ms': 300000})
         self.assertEqual(tool_metadata('view_text_file', {'file_path': r'C:\private\秘密.docx'}),
-                         {'file_label': 'other_file'})
+                         {'file_label': 'other_file', 'read_scope': 'whole_file'})
         child = ('<stderr>[步骤 1/1] 原文禁止进入日志 | level=INFO event=materials.searched '
                  'trace=0123456789ab elapsed_ms=42 query=secret</stderr>')
         self.assertEqual(list(child_timings(child)), [{'child_event': 'materials.searched', 'child_level': 'INFO',
                                                      'child_trace': '0123456789ab', 'child_elapsed_ms': 42}])
+
+    def test_failure_details_use_safe_categories_and_distinguish_deadline(self):
+        from agentscope.tool import ToolResponse
+
+        prefix = '<returncode>-1</returncode><stdout>private-output</stdout><stderr>'
+        timeout_text = prefix + 'TimeoutError: The command execution exceeded the timeout of 1 seconds.</stderr>'
+        self.assertEqual(tool_failure_code(timeout_text, -1), 'reported_timeout')
+        self.assertEqual(tool_failure_code(prefix + 'private failure</stderr>', 1), 'nonzero_exit')
+        self.assertIsNone(tool_failure_code('Error: private output', 0))
+        records = []
+
+        async def execute_shell_command(command: str, timeout: float = 300) -> ToolResponse:
+            """返回受控的 SDK 结果。"""
+            await asyncio.sleep(0.03)
+            if 'decode' in command:
+                raise UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'private-error')
+            return ToolResponse(content=[{'type': 'text', 'text': timeout_text}])
+
+        async def run(snapshot):
+            with patch.object(autonomous_compare, 'execute_shell_command', execute_shell_command):
+                toolkit = autonomous_compare.builtin_toolkit(skill, log, snapshot=snapshot)
+                for command in ('python private-script decode > private-file fixture-key', 'type private-file'):
+                    call = {'type': 'tool_use', 'id': 'fixture', 'name': 'execute_shell_command',
+                            'input': {'command': command, 'timeout': 0.01}}
+                    async for _ in await toolkit.call_tool_function(call):
+                        pass
+
+        skill = Path(__file__).resolve().parent / 'skills/tender-contract-compare'
+        from context_snapshot import ContextSnapshot
+
+        def log(*args, **fields):
+            records.append((args, fields))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            asyncio.run(run(ContextSnapshot(root / 'debug-context', 'fixture-key', log)))
+            events = {args[2]: fields for args, fields in records if args[2] != 'tool.started'}
+            snapshot_ref = events['tool.failed']['snapshot_ref']
+            request = json.loads((root / (snapshot_ref + '-request.json')).read_text(encoding='utf-8'))
+            self.assertEqual(request['call']['input']['command'],
+                             'python private-script decode > private-file [REDACTED]')
+        failure = events['tool.failed']
+        self.assertEqual(failure['failure_code'], 'output_decode_error')
+        self.assertTrue(failure['deadline_reached'])
+        self.assertEqual(failure['tool_timeout_ms'], 10)
+        self.assertEqual(failure['shell_hints'], 'python')
+        self.assertTrue(failure['shell_redirect_hint'])
+        self.assertEqual(events['tool.timeout']['failure_code'], 'reported_timeout')
+        self.assertNotIn('private-', repr(records))
+        self.assertNotIn('fixture-key', repr(records))
 
     def test_stage_timing_tracks_success_tool_link_and_timeout_without_payloads(self):
         with tempfile.TemporaryDirectory() as tmp:
