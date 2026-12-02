@@ -17,6 +17,7 @@ from fill_filter import digest, discover_evidence, finalize
 from final_review import balance_report_quotes, review_once
 from credentials import get_api_key
 from context_snapshot import ContextSnapshot
+from python_tool import execute_python_code
 from execution_trace import child_timings, current_stage, prompt_stats, tool_metadata
 from time import monotonic
 from uuid import uuid4
@@ -29,7 +30,7 @@ from agentscope.formatter import OpenAIChatFormatter
 from agentscope.message import Msg
 from agentscope.model import OpenAIChatModel
 from agentscope.tool import (
-    Toolkit, execute_python_code, execute_shell_command, view_text_file, write_text_file,
+    Toolkit, execute_shell_command, view_text_file, write_text_file,
 )
 
 
@@ -68,7 +69,7 @@ def safe_error_chain(error):
 
 
 def builtin_toolkit(skill, log, tool_requests=None, snapshot=None):
-    """原样注册 AgentScope 内置工具；中间件只观察状态，不改参数或返回值。"""
+    """注册 AgentScope 工具和本地 Python 执行器。"""
     toolkit = Toolkit()
     toolkit.register_agent_skill(str(skill.resolve()))
     functions = (view_text_file, execute_shell_command, execute_python_code, write_text_file)

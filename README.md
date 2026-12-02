@@ -130,13 +130,13 @@ attachments 是历史确定性附件核查的显式入口，输出在原件目�
 
 `autonomous_compare.py` 挂载 tender-contract-compare Skill，直接向代理提供两份材料路径。`real_contract_run.py` 的 compare 转入同一入口。输入可为原始 PDF/Word、UTF-8 文本、Markdown 或 Skill 已生成的提取目录；需要提取原件时由代理通过内置执行工具调用 Skill 包内脚本，已有提取结果则直接读取。
 
-当前只原样注册 AgentScope 1.0.18 的四个内置工具：
+当前注册四个工具。Python 工具使用本地执行器，其他三个沿用 AgentScope SDK。
 
 | 内置工具 | 用途 |
 | --- | --- |
 | view_text_file | 读取 Skill、规则说明、正文和提取证据，支持按行查看。 |
 | execute_shell_command | 浏览目录、文本检索和运行本机命令。Windows 默认命令解释器为 cmd，可显式选择 PowerShell。 |
-| execute_python_code | 按需解析 JSON、检索原文或运行 Python；代码由代理自行决定。 |
+| execute_python_code | 按需执行 Python。stdout 和 stderr 写入临时文件，避免管道积压。仍用 `tool.completed`、`tool.timeout` 和 `tool.cancelled` 追踪退出及耗时。 |
 | write_text_file | 直接写出 comparison.json 等结果文件。 |
 
 六个原专用工具已删除：read_skill、source_catalog、search_text、read_records、declare_scope、submit_review。前三类读取检索需求由内置工具承担；合同范围由代理在报告中说明；结果由代理直接写文件。原来的 load_records 分块与 validate_report 提交协议也已删除，不再要求记录编号、固定读取条数、范围预登记或已读清单。没有新增同功能的专用工具替代它们。工具日志中间件只观察执行状态，不改变工具参数、内容或访问范围。
@@ -166,7 +166,7 @@ attachments 是历史确定性附件核查的显式入口，输出在原件目�
 
 历史专用工具版本的样例曾检出4处预期差异；真实项目曾出现下划线公式误报与附件重复计数。那些结果属于历史版本，不能沿用为当前内置工具入口的准确率或召回率证据。
 
-本次内置工具入口已通过实际 deepseek-v4.1-flash 联调，结果保存在 output-builtin-tools-acceptance。模型检出工期固定单位、回复期限、附件多出和附件缺少4项预期变化；正常填写、同格断行及附件改号没有进入 differences。模型另保留4项待核，status 为 partial，不能称为完整语义验收通过。已验证四个注册对象均为 SDK 原函数，中文读写、Python执行、失败/超时及日志脱敏检查通过。日志中的 safe_stack 只含文件名、行号和函数名，不含源码行、局部变量或请求正文。
+本次内置工具入口已通过实际 deepseek-v4.1-flash 联调，结果保存在 output-builtin-tools-acceptance。模型检出工期固定单位、回复期限、附件多出和附件缺少4项预期变化；正常填写、同格断行及附件改号没有进入 differences。模型另保留4项待核，status 为 partial，不能称为完整语义验收通过。历史联调时四个注册对象均为 SDK 原函数，中文读写、Python执行、失败/超时及日志脱敏检查通过。日志中的 safe_stack 只含文件名、行号和函数名，不含源码行、局部变量或请求正文。
 
 工作目录Skill已移除固定文字比较、附件比较及对应回归脚本。旧scope_compare_test.py、scope_discovery_test.py和real_contract_run.py的attachments阶段为历史验收入口，现明确拒绝执行；请使用autonomous_compare.py和离线评分。长PDF先由模型定位实际合同范围，再调用提取入口处理必要页面，不默认全卷矢量恢复。
 
