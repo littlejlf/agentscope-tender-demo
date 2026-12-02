@@ -33,7 +33,7 @@ class ExecutionTraceTests(unittest.TestCase):
             source.write_text('private-contract-text', encoding='utf-8')
             args = SimpleNamespace(template=source, contract=source, out=root / 'out',
                                    skill=Path(__file__).resolve().parent / 'skills/tender-contract-compare',
-                                   max_iters=1, timeout=10, model='fixture-model', base_url='https://example.invalid')
+                                   max_iters=1, timeout=10, debug_snapshot=True, model='fixture-model', base_url='https://example.invalid')
             usage = SimpleNamespace(input_tokens=10, output_tokens=5)
 
             class Model:
@@ -58,7 +58,7 @@ class ExecutionTraceTests(unittest.TestCase):
                     pass
 
                 async def __call__(self, *_):
-                    result = await self.model([{'role': 'user', 'content': 'private-prompt'}], tools=[])
+                    result = await self.model([{'role': 'user', 'content': 'private-prompt private-api-key'}], tools=[])
                     async for _ in await self.toolkit.call_tool_function(result.content[0]):
                         pass
                     # 验证模型超时日志保留可读报告，同时不回显异常中的上游内容。
@@ -88,3 +88,17 @@ class ExecutionTraceTests(unittest.TestCase):
             for value in ('private-prompt', 'private-contract-text', 'private-api-key', 'private-api-error',
                           'private-upstream-id', 'test-private.txt'):
                 self.assertNotIn(value, trace_text + console.getvalue())
+
+            snapshots = args.out / 'debug-context'
+            def read_snapshot(name):
+                return json.loads((snapshots / name).read_text(encoding='utf-8'))
+
+            request = read_snapshot('model-000001-request.json')
+            self.assertEqual(request['messages'][0]['content'], 'private-prompt [REDACTED]')
+            self.assertEqual(read_snapshot('model-000002-response.json')['status'], 'timeout')
+            self.assertNotIn('private-api-error', str(read_snapshot('model-000002-response.json')))
+            tool = read_snapshot('tool-000001-request.json')
+            self.assertEqual(tool['model_request'], 1)
+            self.assertEqual(tool['call']['input']['file_path'], str(source))
+            self.assertIn('private-contract-text', str(read_snapshot('tool-000001-result-0001.json')))
+            self.assertEqual(read_snapshot('tool-000001-status.json')['status'], 'success')

@@ -180,3 +180,5 @@ attachments 是历史确定性附件核查的显式入口，输出在原件目�
 双击项目根目录的 `open-review-panel.cmd`，或在项目目录运行 `.\.venv\Scripts\python.exe -X utf8 review_panel.py`。页面只监听 `127.0.0.1:8765`。可直接浏览项目根目录下一层已有的 `comparison.json`，也可粘贴双方本机文件路径启动结构化比对，沿用现有模型凭据配置。每次运行使用独立的 `panel-review-*` 目录及同名 `.console.log`。报告按确认差异、待核、已排除查看，可按组成或关键词筛选并导出 JSON。
 
 面板控制台的 `panel.received`、`panel.started` 和 `panel.completed` 均记录任务 trace、阶段和耗时。完成事件记录进程退出码，报告是否为部分交付看页面状态。路径或格式失败看 `panel.rejected`，无法启动看 `panel.failed`；模型及工具诊断在本次子进程日志内查看。面板日志不输出凭据、提示词和原文。刷新或关闭浏览器不会中断已启动的审查，历史报告在交付后可重新选取。
+
+排查模型是否收到某段原文时，可在 Python 比对命令末尾加 `--debug-snapshot`。默认关闭，记录内容和失败排查见[本地上下文快照](docs/结构化审查.md#本地上下文快照)。

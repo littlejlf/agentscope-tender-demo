@@ -16,6 +16,7 @@ from review_delivery import ensure_delivery, inspect_delivery
 from fill_filter import digest, discover_evidence, finalize
 from final_review import balance_report_quotes, review_once
 from credentials import get_api_key
+from context_snapshot import ContextSnapshot
 from execution_trace import child_timings, current_stage, prompt_stats, tool_metadata
 from time import monotonic
 from uuid import uuid4
@@ -66,7 +67,7 @@ def safe_error_chain(error):
     return ">".join(chain)
 
 
-def builtin_toolkit(skill, log, tool_requests=None):
+def builtin_toolkit(skill, log, tool_requests=None, snapshot=None):
     """原样注册 AgentScope 内置工具；中间件只观察状态，不改参数或返回值。"""
     toolkit = Toolkit()
     toolkit.register_agent_skill(str(skill.resolve()))
@@ -89,9 +90,16 @@ def builtin_toolkit(skill, log, tool_requests=None):
         began, status, exit_code, cause, stack = monotonic(), "success", None, "", ""
         result_chars = 0
         seen_child_events = set()
+        snapshot_name = f"tool-{tool_number:06d}"
+        if snapshot:
+            snapshot.save(snapshot_name + "-request.json", **fields, call=call)
         log(2, "开始执行内置工具", "tool.started", **fields)
         try:
+            chunk = 0
             async for result in await next_handler(**kwargs):
+                if snapshot:
+                    chunk += 1
+                    snapshot.save(f"{snapshot_name}-result-{chunk:04d}.json", **fields, content=result.content)
                 # 只识别 SDK 的错误外壳，避免把原文或程序输出写入日志。
                 for block in result.content:
                     if block.get("type") != "text":
@@ -124,6 +132,8 @@ def builtin_toolkit(skill, log, tool_requests=None):
                              for frame in traceback.extract_tb(error.__traceback__)[-6:])
             raise
         finally:
+            if snapshot:
+                snapshot.save(snapshot_name + "-status.json", **fields, status=status, exit_code=exit_code)
             message = {"success": "内置工具执行结束", "failed": "内置工具执行失败，请回查工具诊断",
                        "timeout": "内置工具执行超时", "cancelled": "内置工具执行已取消"}[status]
             log(2, message, "tool.completed" if status == "success" else "tool." + status,
@@ -157,7 +167,7 @@ async def run_review(args, cleanup):
                     'delivery.completed', 'delivery.missing', 'review.failed', 'review.timeout', 'review.cancelled',
                     'final_review.started', 'final_review.completed', 'final_review.skipped', 'final_review.invalid_response',
                     'final_review.timeout', 'final_review.failed', 'final_review.cancelled', 'final_review.quotes_balanced',
-                    'final_review.write_failed'}
+                    'final_review.write_failed', 'snapshot.started', 'snapshot.failed'}
 
     def log(step, message, event, level="INFO", **fields):
         nonlocal trace_available
@@ -239,7 +249,13 @@ async def run_review(args, cleanup):
         return 1
 
     tool_requests = {}
-    toolkit = builtin_toolkit(args.skill, log, tool_requests)
+    snapshot = None
+    if getattr(args, 'debug_snapshot', False):
+        snapshot = ContextSnapshot(args.out / 'debug-context', api_key, log)
+        snapshot.save('session.json', trace=trace, model=args.model)
+        if snapshot.available:
+            log(2, '已开启本地调试快照，按模型轮次和工具编号保存', 'snapshot.started')
+    toolkit = builtin_toolkit(args.skill, log, tool_requests, snapshot)
 
     class LoggedModel(OpenAIChatModel):
         async def __call__(self, *values, **kwargs):
@@ -255,6 +271,9 @@ async def run_review(args, cleanup):
             step = 3 if purpose == 'final_review' else 2
             fields = {'stage': stage, 'model_request': count + 1, 'purpose': purpose}
             messages = kwargs.get('messages', values[0] if values else None)
+            snapshot_name = f"model-{count+1:06d}"
+            if snapshot:
+                snapshot.save(snapshot_name + "-request.json", **fields, messages=messages)
             log(step, '已发起模型请求，等待响应', 'model.requested', **fields,
                 prompt_source='local_evidence' if purpose == 'final_review' else
                               'format_repair' if purpose == 'format_repair' else 'agent_context',
@@ -263,11 +282,16 @@ async def run_review(args, cleanup):
             try:
                 result = await super().__call__(*values, **kwargs)
             except asyncio.CancelledError:
+                if snapshot:
+                    snapshot.save(snapshot_name + "-response.json", **fields, status="cancelled")
                 log(step, '模型请求已取消', 'model.cancelled', 'WARN', **fields,
                     model_elapsed_ms=int((monotonic() - began) * 1000))
                 raise
             except Exception as error:
                 is_timeout = isinstance(error, (TimeoutError, httpx.TimeoutException, APITimeoutError))
+                if snapshot:
+                    snapshot.save(snapshot_name + "-response.json", **fields,
+                                  status="timeout" if is_timeout else "failed", error_type=type(error).__name__)
                 code = getattr(error, 'status_code', None)
                 log(step, '模型请求等待超时' if is_timeout else '模型请求失败，请检查接口与访问权限',
                     'model.timeout' if is_timeout else 'model.failed', 'ERROR', **fields,
@@ -284,6 +308,9 @@ async def run_review(args, cleanup):
             usage = getattr(result, 'usage', None)
             token_counts = {name: value for name in ('input_tokens', 'output_tokens')
                             if type(value := getattr(usage, name, None)) is int}
+            if snapshot:
+                snapshot.save(snapshot_name + "-response.json", **fields, status="returned",
+                              content=result.content, **token_counts)
             log(step, '模型已返回响应', 'model.responded', **fields,
                 model_elapsed_ms=duration, tool_calls=len(calls), **token_counts)
             return result
@@ -545,6 +572,7 @@ def build_parser():
     parser.add_argument("--base-url", default="https://dashscope.aliyuncs.com/compatible-mode/v1")
     parser.add_argument("--max-iters", type=int, default=600)
     parser.add_argument("--timeout", type=int, default=900)
+    parser.add_argument('--debug-snapshot', action='store_true', help='在本轮目录保存本地模型与工具上下文调试快照')
     parser.add_argument('--structured-review',action='store_true',help='独立MD目录、按组成审查及新增删除反向核查')
     return parser
 
