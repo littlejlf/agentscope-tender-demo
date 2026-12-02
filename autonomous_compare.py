@@ -70,7 +70,7 @@ def safe_error_chain(error):
 
 
 def builtin_toolkit(skill, log, tool_requests=None, snapshot=None):
-    """注册读取、写入、Python 与配置了项目时限的 Shell 工具。"""
+    """注册文件读写工具与本地 Python、Shell 执行器。"""
     toolkit = Toolkit()
     toolkit.register_agent_skill(str(skill.resolve()))
     functions = (view_text_file, execute_shell_command, execute_python_code, write_text_file)
@@ -91,6 +91,7 @@ def builtin_toolkit(skill, log, tool_requests=None, snapshot=None):
                   **tool_metadata(name, call.get("input"))}
         began, status, exit_code, cause, stack = monotonic(), "success", None, "", ""
         result_chars, failure_code = 0, None
+        cleanup_unconfirmed = False
         seen_child_events = set()
         snapshot_name = f"tool-{tool_number:06d}"
         if snapshot:
@@ -117,6 +118,10 @@ def builtin_toolkit(skill, log, tool_requests=None, snapshot=None):
                     if code:
                         failure_code = code
                         status = "timeout" if code == 'reported_timeout' else "failed"
+                    if name == 'execute_shell_command' and code == 'reported_timeout':
+                        cleanup_unconfirmed = text.endswith(
+                            'CleanupWarning: The shell exited, but descendant cleanup could not be confirmed.</stderr>',
+                        )
                     if match:
                         for evidence in child_timings(text[match.end():]):
                             key = tuple(evidence.values())
@@ -143,6 +148,8 @@ def builtin_toolkit(skill, log, tool_requests=None, snapshot=None):
             deadline_reached = bool(status in ('failed', 'timeout') and timeout_ms and elapsed_ms >= timeout_ms)
             outcome = dict(status=status, exit_code=exit_code, tool_elapsed_ms=elapsed_ms,
                            result_chars=result_chars, failure_code=failure_code, deadline_reached=deadline_reached)
+            if name == 'execute_shell_command' and status == 'timeout' and failure_code == 'reported_timeout':
+                outcome['cleanup_unconfirmed'] = cleanup_unconfirmed
             if snapshot:
                 snapshot.save(snapshot_name + "-status.json", **fields, **outcome)
             message = {"success": f"工具 {name} 执行结束",
