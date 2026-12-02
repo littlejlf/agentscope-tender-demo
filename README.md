@@ -4,6 +4,8 @@
 
 每次新运行会在结果目录生成 `execution-trace.jsonl`，`run.json` 的 `call_timing_by_stage` 汇总模型审查、格式修复和各内置工具的调用次数与累计耗时。逐条事件可用阶段、模型轮次和工具流水号关联。提示词、命令和原文只记录统计或固定分类标签。字段、级别及排查方式见[调用计时与等待诊断](docs/结构化审查.md#调用计时与等待诊断)。
 
+结构化审查的反向阶段同时接收可定位的增删待核项。INFO 事件 `structured.reverse_candidates` 记录候选数和执行状态，`structured.reverse_reconciled` 汇总确认、撤回和保留待核的数量。逐条理由在报告及反向核查产物中查看。
+
 Word提取现恢复自动编号并保留raw_text/numbering来源；合同引文回读使用同一读取器。新增word.numbering_checked统计恢复及未解决段落数，遇未知编号回查extraction.json及页面。不影响正文及归属的纯编号调整由Agent忽略，引用目标和正文数值变化仍核对。须新建目录重提取，旧报告和旧评估不自动改写；支持范围见Skill的references/source-layout.md。
 
 当前单组及批量入口通过credentials.py读取密钥：环境变量优先，否则读取本机local_credentials.py中的DASHSCOPE_API_KEY字符串常量。本机配置已按用户要求填入，且由.gitignore排除；不需要在PowerShell重复输入。读取器只解析常量，不执行配置代码，不输出凭据。迁移时本地配置需单独提供，不在Git仓库内。

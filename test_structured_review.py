@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from structured_workflow import material_reader,review,validate_packages,reconcile_reverse
+from structured_workflow import empty_report, material_reader, review, validate_packages, reconcile_reverse
 from fill_filter import discover_evidence,filter_report
 from test_fill_filter import report,write_contract
 
@@ -279,6 +279,75 @@ class WorkflowTests(unittest.TestCase):
         for status in ('仅标题', '仅引用', '提取不完整'):
             with self.subTest(status=status):
                 self.exercise(attachment_status=status)
+
+    def test_reverse_stage_resolves_locatable_pending_clause(self):
+        rule = '税率调整时，未付金额按新税率重新计算。'
+        added_id, fixed_id, invalid_id = 'agreement-P1', 'agreement-D1', 'agreement-P2'
+        module = material_reader(SKILL)
+        for outcome in ('confirmed', 'unrelated_query', 'unresolved', 'withdrawn'):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                shared_pages = [(3, '通用合同条款'), (4, '专用合同条款'), (5, '附件二：材料表')]
+                template_line = '金额（含税）：____元。' + (rule if outcome == 'withdrawn' else '')
+                contract_line = '金额：<u>100</u>元，其中不含税金额与税金合计100元。' + rule
+                template, te = pdf_fixture(root, 'template', [(2, '合同协议书\n' + template_line), *shared_pages])
+                contract, ce = pdf_fixture(root, 'contract', [(2, '合同协议书\n' + contract_line), *shared_pages])
+                out = root / 'out'; out.mkdir()
+                args = SimpleNamespace(template=template, contract=contract, out=out, skill=SKILL)
+                calls, logs = [], []
+
+                async def invoke(message):
+                    calls.append(message)
+                    if len(calls) == 1:
+                        for role, extraction in [('template', te), ('contract', ce)]:
+                            scope = root / f'{role}-scope.json'
+                            write_json(scope, scope_for(module, extraction))
+                            module.build(extraction, out / 'materials' / role, scope)
+                    elif len(calls) <= 5:
+                        key, component = (('agreement', '协议书'), ('general', '通用条款'),
+                                          ('special', '专用条款'), ('attachments', '附件'))[len(calls) - 2]
+                        stage = empty_report('已核该组成', component)
+                        if key == 'agreement':
+                            stage['differences'] = [dict(report(template_line, contract_line)['differences'][0],
+                                                         id=fixed_id, component=component, clause='签约合同价')]
+                            stage['exclusions'] = [{'id': 'agreement-E1', 'description': '总价构成说明'}]
+                            candidate = dict(id=added_id, component=component, clause='签约合同价',
+                                             candidate_kind='clause_added', candidate_quote=rule,
+                                             contract_location={'block': 'B000002', 'page': 99},
+                                             description='需反查模板同义约定')
+                            stage['pending'] = [candidate, dict(candidate, id=invalid_id,
+                                                               candidate_quote='来源正文中不存在')]
+                        write_json(out / 'review_sections' / key / 'comparison.json', stage)
+                    else:
+                        self.assertIn(added_id, message)
+                        self.assertNotIn(invalid_id, message)
+                        self.assertNotIn(rule, message)
+                        checks = [] if outcome == 'unresolved' else [module.search(
+                            out / 'materials/template', '无关查询' if outcome == 'unrelated_query' else rule, '协议书')]
+                        write_json(out / 'reverse_checks.json', {'checks': [dict(
+                            id=added_id, side='template', component='协议书', searched_nodes=['part2'],
+                            decision='confirmed' if outcome == 'unrelated_query' else outcome,
+                            reason='已核对原句及上下文' if checks else '模板范围缺口待确认', searches=checks)]})
+                    return SimpleNamespace(to_dict=lambda: {'content': '完成'})
+
+                asyncio.run(review(invoke, 'task', args, lambda *a, **k: logs.append((a, k))))
+                final = json.loads((out / 'comparison.json').read_text(encoding='utf-8'))
+                self.assertEqual(len(calls), 6)
+                self.assertEqual([row['id'] for row in final['differences']],
+                                 [fixed_id, added_id] if outcome == 'confirmed' else [fixed_id])
+                self.assertEqual([row['id'] for row in final['exclusions']],
+                                 ['agreement-E1', added_id] if outcome == 'withdrawn' else ['agreement-E1'])
+                pending = {row['id']: row for row in final['pending']}
+                self.assertIn(invalid_id, pending)
+                if outcome == 'confirmed':
+                    candidate = final['differences'][-1]
+                    self.assertEqual(candidate['contract_location']['page'], 2)
+                    self.assertEqual(candidate['change_quote'], rule)
+                    self.assertEqual(candidate['contract_quote'], contract_line)
+                    self.assertNotIn(added_id, pending)
+                elif outcome != 'withdrawn':
+                    self.assertIn('verification_note', pending[added_id])
+                self.assertNotIn(rule, repr(logs))
 
     def test_global_model_budget_stops_and_logs_without_secret(self):
         import autonomous_compare

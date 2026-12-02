@@ -145,7 +145,8 @@ async def run(args):
                     'tool.started', 'tool.completed', 'tool.failed', 'tool.timeout', 'tool.cancelled', 'skill.child_event',
                     'review.waiting', 'review.budget_rejected', 'structured.stage_started',
                     'structured.stage_finished', 'structured.stage_skipped', 'structured.format_degraded',
-                    'structured.host_timing', 'fill_filter.started', 'fill_filter.completed', 'fill_filter.failed',
+                    'structured.host_timing', 'structured.reverse_candidates', 'structured.reverse_reconciled',
+                    'fill_filter.started', 'fill_filter.completed', 'fill_filter.failed',
                     'delivery.completed', 'delivery.missing', 'review.failed', 'review.timeout', 'review.cancelled'}
 
     def log(step, message, event, level="INFO", **fields):

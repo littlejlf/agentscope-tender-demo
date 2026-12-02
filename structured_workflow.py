@@ -10,7 +10,7 @@ from time import monotonic
 import asyncio
 import traceback
 from types import SimpleNamespace
-from review_contract import validate_report
+from review_contract import COMPONENTS, validate_report
 from review_delivery import inspect_delivery, preserve_review_content
 from execution_trace import trace_stage
 
@@ -227,7 +227,40 @@ def normalize_attachments(report, module, indices):
     return result, audit
 
 
-def reconcile_reverse(out, module, indices, before, after):
+def pending_reverse_candidates(report, module, indices):
+    """仅把有明确增删类型且能回查原句的待核记录交给反向阶段。"""
+    blocks = {side: {block['id']: block for block in index.get('blocks', [])}
+              for side, index in indices.items()}
+    scopes = {side: {component: {block for node in index['nodes'] if node['component'] == component
+                                 for block in node['block_ids']} for component in COMPONENTS}
+              for side, index in indices.items()}
+    candidates = {}
+    for row in report['pending']:
+        kind, component = row.get('candidate_kind'), row.get('component')
+        if kind not in ('clause_added', 'clause_deleted') or not isinstance(component, str) or component not in COMPONENTS:
+            continue
+        source, other = ('contract', 'template') if kind == 'clause_added' else ('template', 'contract')
+        location, quote, clause = row.get(f'{source}_location'), row.get('candidate_quote'), row.get('clause')
+        if not isinstance(location, dict) or not isinstance(location.get('block'), str):
+            continue
+        if not isinstance(quote, str) or not module.plain(quote) or not isinstance(clause, str) or not clause.strip():
+            continue
+        block_id = location['block']
+        block = blocks[source].get(block_id)
+        if block_id not in scopes[source][component] or not block or module.plain(quote) not in module.plain(block['text']):
+            continue
+        # 生成的差异引用同一个已核实正文块，定位从索引回填，避免沿用模型给错的页号。
+        candidates[row['id']] = {
+            'id': row['id'], 'component': component, 'kind': kind, 'clause': clause,
+            f'{source}_location': {k: block[k] for k in ('page', 'paragraph', 'cell', 'md_lines') if k in block}
+                                  | {'block': block_id},
+            f'{source}_quote': block['text'], f'{other}_location': {'section': component}, f'{other}_quote': '',
+            'change_quote': quote, 'description': row['description'],
+        }
+    return candidates
+
+
+def reconcile_reverse(out, module, indices, before, after, pending_candidates=None):
     """逐条核验增删，无法证实的条目转待核，其余差异继续交付。"""
     result, audit = normalize_attachments(after, module, indices)
     baseline, baseline_audit = normalize_attachments(before, module, indices)
@@ -239,7 +272,20 @@ def reconcile_reverse(out, module, indices, before, after):
             rows = []
     except (OSError, ValueError, KeyError, TypeError):
         rows = []
+    pending_candidates = pending_candidates or {}
+    if pending_candidates:
+        # 待核项的状态由回执决定。恢复原记录后再处理，避免模型直接改数组绕过证据校验。
+        result['differences'] = [r for r in result['differences'] if r['id'] not in pending_candidates]
+        result['pending'] = [r for r in result['pending'] if r['id'] not in pending_candidates]
+        result['pending'].extend(r for r in baseline['pending'] if r['id'] in pending_candidates)
+        result['exclusions'] = [r for r in result['exclusions']
+                                if not isinstance(r, dict) or r.get('id') not in pending_candidates]
+    checks_by_id = {}
+    for row in rows:
+        if isinstance(row, dict) and isinstance(row.get('id'), str):
+            checks_by_id.setdefault(row['id'], []).append(row)
     originals = {r['id']: r for r in baseline['differences']}
+    originals.update(pending_candidates)
     finals = {r['id']: r for r in result['differences']}
     for ident, record in {**originals, **finals}.items():
         if record['kind'] not in REVERSE_KINDS:
@@ -248,22 +294,52 @@ def reconcile_reverse(out, module, indices, before, after):
                 result['differences'].append(record)
                 audit.append({'action': 'restore_checkpoint_record', 'id': ident})
             continue
-        matching = [r for r in rows if isinstance(r, dict) and r.get('id')==ident]
+        matching = checks_by_id.get(ident, [])
         if len(matching) != 1:
             reason = '反向核查回执缺失或编号重复'
         else:
             try:
                 # 严格核验器只接收当前条目，异常不会扩散到其他条目。
+                check = matching[0]
+                from_pending = ident in pending_candidates
+                if from_pending and (not isinstance(check.get('reason'), str) or not check['reason'].strip()):
+                    raise ValueError('待核增删回执缺少明确核查依据')
+                confirmed = check.get('decision') == 'confirmed' if from_pending else ident in finals
+                if from_pending and check.get('decision') == 'unresolved':
+                    expected_side = 'template' if record['kind'] == 'clause_added' else 'contract'
+                    if check.get('side') != expected_side or check.get('component') != record['component']:
+                        raise ValueError('待核增删回执方向或组成不符')
+                    result['status'] = 'partial'
+                    next(row for row in result['pending'] if row['id'] == ident)['verification_note'] = check['reason']
+                    audit.append({'action': 'reverse_pending_unresolved', 'id': ident, 'reason': check['reason']})
+                    continue
+                if from_pending and check.get('decision') in ('confirmed', 'withdrawn'):
+                    if not any(module.plain(receipt.get('query', '')) == module.plain(record['change_quote'])
+                               for receipt in check.get('searches', [])):
+                        raise ValueError('待核增删缺少候选原句回执')
                 single_before = empty_report()
                 single_after = empty_report()
                 single_before['differences'] = [record]
-                single_after['differences'] = [record] if ident in finals else []
+                single_after['differences'] = [record] if confirmed else []
                 validate_reverse(out, module, indices, single_before, single_after, matching)
+                if from_pending:
+                    decision = check['decision']
+                    result['pending'] = [row for row in result['pending'] if row['id'] != ident]
+                    if confirmed:
+                        other = check['side']
+                        result['differences'].append({**record, 'description': check['reason'],
+                                                      f'{other}_location': {'section': record['component'],
+                                                                            'absence_evidence': check['reason']}})
+                    else:
+                        result['exclusions'].append({**record, 'reason': check['reason']})
+                    audit.append({'action': 'reverse_pending_' + decision, 'id': ident})
                 continue
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 reason = '反向核查的方向、范围、回执或完整性未通过核验'
         result['differences'] = [r for r in result['differences'] if r['id'] != ident]
-        if not any(r['id']==ident for r in result['pending']):
+        if ident in pending_candidates:
+            next(row for row in result['pending'] if row['id'] == ident)['verification_note'] = reason
+        elif not any(r['id']==ident for r in result['pending']):
             result['pending'].append({**record, 'description': reason+'。原候选结论见original_difference。',
                                       'original_difference': record})
         audit.append({'action': 'reverse_to_pending', 'id': ident, 'reason': reason})
@@ -457,6 +533,8 @@ async def _review(invoke, task, args, log, repair=None):
 协议书完整核查并回读重点清单。协议书只比较引用文字，整份附件增减与附件表格字段交给附件阶段。
 附件逐份核清单，表格仅比较字段名。实际附出的空白表或仅标题的保函仍计入清单。清单核实后，无同用途对应项时逐份写 attachment_added 或 attachment_missing 候选到 differences，供反向阶段核查。担保约定为“不要求”或“/”不取消清单差异。回读全文中节点首尾相邻块，避免截掉续文。附件正文缺口另记 coverage/pending。只有清单边界、归属或用途对应本身不明确时，才将附件增减列为待核。通用条款已核实未附正文时记录覆盖缺口后结束该组成。
 先应用模板下划线和语义填写排除，再比固定内容。纯全半角、无影响的纯编号、同格换行均忽略。
+同段有多项变化时分别登记，可共用完整引文。总价下的不含税金额、税额及所列税率若仅说明填入总价的构成，可记 exclusions。段末独立的税率调整或付款规则单独判断，字段名改写单独登记。
+固定句疑似增删但尚待对方回查时，可在 pending 独立登记 id、description、clause、component、candidate_kind（clause_added 或 clause_deleted）、candidate_quote（实际变化原句），并在存在该句的一侧的 contract_location 或 template_location 写入 block。请使用目录索引中属于该组成的正文块编号。
 新增删除留给反向阶段核实。写 {folder/'comparison.json'}，用1.0五数组，本阶段id以{key}-开头。
 coverage声明component={component}，记录范围、已核实部分及缺口。及时保存，完成后回读。'''
             await stage(key, message)
@@ -469,18 +547,28 @@ coverage声明component={component}，记录范围、已核实部分及缺口。
     merged = checkpoint()
     dump(out/'comparison.before_reverse.json', merged)
     candidates = [r['id'] for r in merged['differences'] if r['kind'] in REVERSE_KINDS]
-    if candidates and not getattr(args, '_review_budget_exhausted', False):
-        await stage('reverse', f'''候选在 {out/'comparison.json'}，只核查增删候选 {json.dumps(candidates)}。
+    pending_candidates = pending_reverse_candidates(merged, module, indices)
+    budget_exhausted = getattr(args, '_review_budget_exhausted', False)
+    log(2, '已整理反向核查候选', 'structured.reverse_candidates', stage='reverse',
+        differences=len(candidates), pending=len(pending_candidates),
+        status='skipped_budget' if budget_exhausted else 'ready' if candidates or pending_candidates else 'empty')
+    if (candidates or pending_candidates) and not budget_exhausted:
+        await stage('reverse', f'''候选在 {out/'comparison.json'}。核查 differences 中的增删候选 {json.dumps(candidates)}，以及 pending 中的可定位增删候选 {json.dumps(list(pending_candidates))}。
 双方实际材料路径见materials-state.json。新增查模板，删除查合同，附件增减查附件范围。
 用 {script} --package 对方材料路径 --component 对应组成 --search 原句或片段 --result 新回执文件检索，并回读MD上下文。
 同一查询和范围可复用真实回执。零命中需结合范围完整性。未确认范围时只将该条转pending，其他固定差异保留。
 保存 {out/'reverse_checks.json'}，结构{{"checks":[{{"id":"候选id","side":"template或contract","component":"对应组成","searched_nodes":["对方组成全部节点id"],"decision":"confirmed/withdrawn/unresolved","reason":"核查依据","searches":[脚本完整回执]}}]}}。
-更新comparison.json，撤回误报留exclusions，其他记录保留。结束后回读。''')
+pending 候选按 candidate_kind 指示查询方向，确认或撤回时至少提供一次以 candidate_quote 为查询的完整回执，可加同义检索。此类候选只写回执，宿主据此处理结果。证据不足时记 unresolved 并写明缺口。
+对原 differences 候选更新comparison.json，撤回误报留exclusions，其他记录保留。结束后回读。''')
     final = await load_report(out/'comparison.json', None, 'reverse')
     verifying = monotonic()
-    final, audit = reconcile_reverse(out, module, indices, merged, final)
+    final, audit = reconcile_reverse(out, module, indices, merged, final, pending_candidates)
     log(2, '宿主已完成反向回执校验', 'structured.host_timing', stage='reverse',
         method='reconcile_reverse', method_elapsed_ms=int((monotonic() - verifying) * 1000))
+    log(2, '已核对增删待核项的交付状态', 'structured.reverse_reconciled', stage='reverse',
+        confirmed=sum(r['id'] in pending_candidates for r in final['differences']),
+        unresolved=sum(r['id'] in pending_candidates for r in final['pending']),
+        withdrawn=sum(r['action'] == 'reverse_pending_withdrawn' for r in audit))
     if merged['status']=='partial' or any(d['status']!='returned' for d in workflow['stage_details']):
         final['status'] = 'partial'
     dump(out/'reverse_validation.json', audit)
