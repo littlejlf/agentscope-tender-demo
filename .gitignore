@@ -1,7 +1,48 @@
+# 本地 Python 环境和缓存
 .venv/
+venv/
 __pycache__/
-output*/
+*.py[cod]
+.pytest_cache/
+
+# 本地凭据
 .env
+.env.*
+!.env.example
 local_credentials.py
-test-materials/
-evaluation-nine-*/
+
+# 审查、测试和评分的本地输出目录
+/runs/
+/results/
+/output*/
+/output-*-root.txt
+/codex-*/
+/panel-review-*/
+/evaluation-*/
+/test-materials/
+/%OUT%/
+/_tmp_probe.py
+
+# 自定义输出路径中的日志、执行快照和提取产物
+*.log
+debug-context/
+materials/
+materials-recovered/
+review_sections/
+confirmed-evidence/
+.filter_evidence/
+execution-trace.jsonl
+run.json
+structured-run.json
+comparison*.json
+reverse_checks.json
+reverse_validation.json
+filter_decisions.json
+final_review.json
+extraction.json
+
+# 原件与手工归档
+*.pdf
+*.doc
+*.docx
+*.zip
