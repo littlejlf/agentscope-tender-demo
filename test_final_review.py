@@ -76,13 +76,39 @@ class FinalReviewTests(unittest.IsolatedAsyncioTestCase):
         data = self.prepare('工期：30日历天', '工期：35日历天', markup='工期：<u>30</u>日历天')
         candidates = self.candidates(data)
         self.assertEqual(candidates[0]['allowed_reason'], 'template_underline')
-        before = deepcopy(data)
-        with self.assertRaises(ValueError):
-            apply_exclusions(data, candidates, {'exclude': [
-                {'id': 'D1', 'reason': 'template_underline', 'evidence': '模板有下划线'},
-                {'id': 'D2', 'reason': 'template_underline', 'evidence': '未知编号'},
-            ]})
-        self.assertEqual(data, before)
+        rejected = []
+        decisions = apply_exclusions(data, candidates, {'exclude': [
+            {'id': 'D1', 'reason': 'template_underline', 'evidence': '模板有下划线'},
+            {'id': 'D2', 'reason': 'template_underline', 'evidence': '未知编号'},
+        ]}, rejections=rejected)
+        self.assertEqual(data['differences'], [])
+        self.assertEqual(decisions[0]['original_record']['id'], 'D1')
+        self.assertEqual(rejected, [{'reason': 'unknown_candidate'}])
+
+    async def test_final_review_preserves_candidate_with_duplicate_id_and_logs_rejections(self):
+        data = self.prepare('交付（%）', '交付(%)')
+        original = data['differences'][0]
+        data['differences'].append(dict(original, id='D2'))
+        valid = {'id': 'D1', 'reason': 'width_equivalent', 'evidence': '仅字符宽度变化'}
+        duplicate = dict(valid, id='D2')
+        blob = json.dumps({'exclude': [valid, duplicate, duplicate]})
+        model = AsyncMock(return_value=SimpleNamespace(content=[{'type': 'text', 'text': blob}]))
+        model.review_requests = 0
+        ledger = await review_once(data, self.evidence, self.args, model, self.log, 30)
+        self.assertEqual(ledger['status'], 'completed')
+        self.assertEqual([d['id'] for d in data['differences']], ['D2'])
+        self.assertEqual([r['reason'] for r in ledger['rejected_entries']], ['duplicate_candidate'] * 2)
+        self.assertEqual(self.events[-1][-1]['rejected'], 2)
+        self.assertNotIn(valid['evidence'], repr(self.events))
+
+    def test_block_bound_contract_evidence_supports_short_width_quote(self):
+        data = self.prepare('（1）', '付款项目(1)', markup='付款项目（1）')
+        row = data['differences'][0]
+        row.update(contract_location={'block': 'B000001'}, contract_quote='<u>(1)</u>')
+        blocks = {'B000001': {'text': '付款项目(1)', 'paragraph': 1}}
+        candidates, _ = build_candidates(data, self.evidence, self.args.contract, self.args.out, self.args.skill,
+                                         contract_blocks=blocks)
+        self.assertEqual(candidates[0]['allowed_reason'], 'width_equivalent')
 
     async def test_timeout_invalid_and_exhausted_preserve_report(self):
         data = self.prepare('（1）', '(1)')

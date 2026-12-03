@@ -177,7 +177,7 @@ attachments 是历史确定性附件核查的显式入口，输出在原件目�
 
 结构化流程现在按健壮性设计：材料目录缺失时仍会让模型从原件路径继续，父子范围重叠自动拆分，单条反向回执失败只转为pending，阶段中断保留检查点并交付partial。`delivery_state=valid`仅表示报告结构可读，不表示语义准确。详见[结构化审查](docs/结构化审查.md)。
 
-目录降级时，分别处理已核实缺正文和范围待确认的组成。前者记录覆盖缺口，后者继续补读。用 `structured.materials_available` 的 `retained_absences` 和 `structured.stage_skipped` 的 `reason_code`、`absence_source` 排查。[降级日志与证据](docs/结构化审查.md#健壮性与局部降级2026-12-01)
+目录降级时，保留可独立验证的节点和缺失声明。用 `structured.materials_available` 的 `scope_gaps`、`retained_absences` 排查。反查允许补充检索，逐条验收，局部改写可用双侧原文核实。程序过滤可使用已验证的模板节点，最后一轮复核逐条验收排除依据。[降级日志与证据](docs/结构化审查.md#健壮性与局部降级2026-12-01)
 
 ## 本地合同对比工作台
 

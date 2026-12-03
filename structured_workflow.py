@@ -13,9 +13,14 @@ from types import SimpleNamespace
 from review_contract import COMPONENTS, validate_report
 from review_delivery import inspect_delivery, preserve_review_content
 from execution_trace import trace_stage
+from fill_filter import block_references
 
 PARTS = (('agreement','协议书'),('general','通用条款'),('special','专用条款'),('attachments','附件'))
 REVERSE_KINDS={'clause_added','clause_deleted','attachment_added','attachment_missing'}
+
+
+class ReverseEvidenceError(ValueError):
+    """反查验收的固定诊断，可写入报告而不回显工具参数。"""
 
 
 def material_reader(skill):
@@ -50,23 +55,44 @@ def source_hash(source):
     return json.loads(meta.read_text(encoding='utf-8-sig')).get('source_sha256')
 
 
+def validate_package(args, module, role, *, require_confirmed=True, check_node_files=True, check_filter_evidence=True):
+    """校验单侧材料来源，局部取证可以直接使用已校验的原始块和过滤文件。"""
+    source = getattr(args, role)
+    state_path = args.out/'materials-state.json'
+    state = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}
+    declared_path = state.get(role, {}).get('path') if isinstance(state.get(role), dict) else None
+    folder = args.out / (declared_path or ('materials/' + role))
+    index = module.verify(folder, check_node_files=check_node_files, check_filter_evidence=check_filter_evidence)
+    expected = source_hash(source)
+    if not expected or (require_confirmed and not index['confirmed']) or index.get('source_sha256') != expected:
+        raise ValueError('阅读材料未确认范围或未绑定正确原件')
+    if source.is_file() and source.suffix.lower()=='.doc':
+        from word_source import verify_conversion
+        verify_conversion(source,folder/'raw/extraction.json',args.skill)
+    return folder, index
+
+
 def validate_packages(args, require_confirmed=True):
-    """绑定双方原件、范围及MD摘要，禁止读取合同侧或探查目录来冒充模板。"""
-    module=material_reader(args.skill);indices={}
-    for role,source in (('template',args.template),('contract',args.contract)):
-        state_path = args.out/'materials-state.json'
-        state = json.loads(state_path.read_text(encoding='utf-8')) if state_path.exists() else {}
-        declared_path = state.get(role, {}).get('path') if isinstance(state.get(role), dict) else None
-        folder = args.out / (declared_path or ('materials/' + role))
-        index=module.verify(folder)
-        expected=source_hash(source)
-        if not expected or (require_confirmed and not index['confirmed']) or index.get('source_sha256') != expected:
-            raise ValueError('阅读材料未确认范围或未绑定正确原件')
-        if source.is_file() and source.suffix.lower()=='.doc':
-            from word_source import verify_conversion
-            verify_conversion(source,folder/'raw/extraction.json',args.skill)
-        indices[role]=index
-    return module,indices
+    module = material_reader(args.skill)
+    return module, {role: validate_package(args, module, role, require_confirmed=require_confirmed)[1]
+                    for role in ('template', 'contract')}
+
+
+def filter_materials(args):
+    """优先独立校验模板证据；合同目录仅为块号提供可选的来源定位。"""
+    module = material_reader(args.skill)
+    indices = {}
+    evidence = None
+    for role in ('template', 'contract'):
+        try:
+            folder, index = validate_package(args, module, role, require_confirmed=False, check_node_files=False,
+                                             check_filter_evidence=role == 'template')
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        indices[role] = index
+        if role == 'template' and index.get('filter_evidence_file'):
+            evidence = folder/index['filter_evidence_file']
+    return evidence, indices
 
 
 def recover_materials(args, log):
@@ -119,7 +145,10 @@ def recover_materials(args, log):
                     if scope_path:
                         statement = json.loads(scope_path.read_text(encoding='utf-8-sig'))
                         block_ids = {b['id'] for b in blocks}
-                        if any(n.get('start') not in block_ids or n.get('end') not in block_ids for n in statement.get('nodes', [])):
+                        explicitly_bound = (isinstance(requested, dict) and requested.get('extraction')
+                                            and Path(requested['extraction']).resolve() == candidate.resolve())
+                        if not explicitly_bound and any(n.get('start') not in block_ids or n.get('end') not in block_ids
+                                                        for n in statement.get('nodes', [])):
                             scope_path = None
                     target = args.out/'materials-recovered'/role
                     count = 1
@@ -142,9 +171,53 @@ def recover_materials(args, log):
         log(2, '该侧阅读材料已核验，按可用范围继续' if entry['path'] else '该侧无可信提取正文，记录缺口并保留另一侧结果',
             'structured.materials_available', 'INFO' if entry['mode']=='confirmed' else 'WARN', role=role,
             mode=entry['mode'], nodes=len(indices[role]['nodes']),
-            retained_absences=len(indices[role]['unavailable']) if entry['mode']=='fulltext' else 0)
+            retained_absences=len(indices[role]['unavailable']) if entry['mode']=='fulltext' else 0,
+            scope_gaps=len(indices[role].get('scope_gaps', [])))
     dump(args.out/'materials-state.json', state)
     return module, indices
+
+
+def anchored_quote(module, index, component, location, quote):
+    """回查单块或连续原文块。归属和引文均应能在同一个已验证节点定位。"""
+    blocks = {block['id']: block for block in index['blocks']}
+    ids = block_references(location, blocks)
+    if not ids or not isinstance(quote, str) or not module.plain(quote):
+        return []
+    if not any(set(ids).issubset(n['block_ids']) for n in index['nodes'] if n['component'] == component):
+        return []
+    chosen = [blocks[b] for b in ids]
+    parts = [module.plain(b['text']) for b in chosen]
+    text, target = ''.join(parts), module.plain(quote)
+    start = text.find(target)
+    if start < 0 or text.find(target, start+1) >= 0:
+        return []
+    # 回执可以先引用邻近标题作上下文，页段号仍应落在正文引文起点。
+    offset = 0
+    for block, part in zip(chosen, parts):
+        offset += len(part)
+        if start < offset:
+            break
+    positions = [b for b in ('page', 'paragraph') if type(location.get(b)) is int]
+    if any(block.get(key) != location[key] for key in positions):
+        return []
+    return chosen
+
+
+def paired_text_confirmed(module, indices, record, check):
+    """模型明确核对相同位置时，程序只验证双侧原文锚点与确有文字变化。"""
+    if record['kind'] not in ('clause_added','clause_deleted') or check.get('change_scope') != 'paired_text':
+        return False
+    evidence = check.get('evidence')
+    if not isinstance(evidence, dict):
+        return False
+    quotes = []
+    for role in ('template', 'contract'):
+        location = evidence.get(f'{role}_location')
+        quote = evidence.get(f'{role}_quote')
+        if not anchored_quote(module, indices[role], record['component'], location, quote):
+            return False
+        quotes.append(module.plain(quote))
+    return quotes[0] != quotes[1]
 
 
 def validate_reverse(out, module, indices, before, after, checks_rows=None):
@@ -153,9 +226,9 @@ def validate_reverse(out, module, indices, before, after, checks_rows=None):
     if rows is None:
         checks=json.loads((out/'reverse_checks.json').read_text(encoding='utf-8-sig'))
         rows=checks.get('checks')
-    if not isinstance(rows,list):raise ValueError('反向核查记录缺失')
+    if not isinstance(rows,list):raise ReverseEvidenceError('反向核查记录缺失')
     by_id={x.get('id'):x for x in rows}
-    if len(by_id)!=len(rows):raise ValueError('反向核查编号重复')
+    if len(by_id)!=len(rows):raise ReverseEvidenceError('反向核查编号重复')
     originals={x['id']:x for x in before['differences'] if x['kind'] in REVERSE_KINDS}
     finals={x['id']:x for x in after['differences'] if x['kind'] in REVERSE_KINDS}
     for ident,record in {**originals,**finals}.items():
@@ -165,21 +238,30 @@ def validate_reverse(out, module, indices, before, after, checks_rows=None):
         nodes = [node for node in index['nodes'] if node['component'] == component]
         targets = {node['id'] for node in nodes}
         if check.get('side')!=side or check.get('component')!=component or not check.get('reason'):
-            raise ValueError('新增删除反向核查方向或依据缺失')
-        if set(check.get('searched_nodes',[]))!=targets or not check.get('searches'):
-            raise ValueError('新增删除未核查对方对应组成完整范围')
+            raise ReverseEvidenceError('新增删除反向核查方向或依据缺失')
+        if not check.get('searches'):
+            raise ReverseEvidenceError('缺少对应组成的反向检索回执')
         if ident in finals:
-            # 实际附出的标题页能证明附件身份。缺页或仅引用仍不足以核对清单边界。
-            allowed_statuses = {'正文已提取'}
-            if record['kind'] in ('attachment_added', 'attachment_missing') and component == '附件':
-                allowed_statuses.add('仅标题')
-            if (check.get('decision') != 'confirmed' or not index.get('confirmed') or not nodes
-                    or any(node['status'] not in allowed_statuses or node.get('missing_pages') for node in nodes)
-                    or any(entry['component'] == component and entry['status'] == '未确认'
-                           for entry in index.get('unavailable', []))):
-                raise ValueError('范围不完整或未核实的新增删除不能作为确定差异')
+            if check.get('decision') != 'confirmed':
+                raise ReverseEvidenceError('差异缺少模型确认结论')
+            if check.get('change_scope') == 'paired_text':
+                if not paired_text_confirmed(module, indices, record, check):
+                    raise ReverseEvidenceError('对应原文改写缺少可核验的双侧定位或引文')
+            else:
+                # 整条增删依赖缺失侧范围，允许附带其他组成的补充检索。
+                searched = check.get('searched_nodes')
+                if not isinstance(searched, list) or not all(isinstance(n, str) for n in searched) or not targets.issubset(searched):
+                    raise ReverseEvidenceError('新增删除未覆盖对方对应组成的全部节点')
+                allowed_statuses = {'正文已提取'}
+                if record['kind'] in ('attachment_added', 'attachment_missing') and component == '附件':
+                    allowed_statuses.add('仅标题')
+                if (not module.scope_confirmed(index, component) or not nodes
+                        or any(node['status'] not in allowed_statuses or node.get('missing_pages') for node in nodes)
+                        or any(entry['component'] == component and entry['status'] == '未确认'
+                               for entry in index.get('unavailable', []))):
+                    raise ReverseEvidenceError('范围不完整或未核实的新增删除不能作为确定差异')
         elif check.get('decision') not in ('withdrawn','unresolved'):
-            raise ValueError('撤回或未解决的原候选缺少记录')
+            raise ReverseEvidenceError('撤回或未解决的原候选缺少记录')
         for receipt in check['searches']:
             # 跨组成查询可以留作模型判断的补充，本组成的查询记录才用于验收。
             if not isinstance(receipt, dict) or receipt.get('component') != component:
@@ -190,7 +272,7 @@ def validate_reverse(out, module, indices, before, after, checks_rows=None):
             if isinstance(receipt.get('hits'), list):
                 break
         else:
-            raise ValueError('缺少对应组成的有效反向检索回执')
+            raise ReverseEvidenceError('缺少对应组成的有效反向检索回执')
 
 
 def normalize_attachments(report, module, indices):
@@ -240,11 +322,6 @@ def normalize_attachments(report, module, indices):
 
 def pending_reverse_candidates(report, module, indices):
     """仅把有明确增删类型且能回查原句的待核记录交给反向阶段。"""
-    blocks = {side: {block['id']: block for block in index.get('blocks', [])}
-              for side, index in indices.items()}
-    scopes = {side: {component: {block for node in index['nodes'] if node['component'] == component
-                                 for block in node['block_ids']} for component in COMPONENTS}
-              for side, index in indices.items()}
     candidates = {}
     for row in report['pending']:
         kind, component = row.get('candidate_kind'), row.get('component')
@@ -252,20 +329,23 @@ def pending_reverse_candidates(report, module, indices):
             continue
         source, other = ('contract', 'template') if kind == 'clause_added' else ('template', 'contract')
         location, quote, clause = row.get(f'{source}_location'), row.get('candidate_quote'), row.get('clause')
-        if not isinstance(location, dict) or not isinstance(location.get('block'), str):
+        if not isinstance(location, dict) or not isinstance(clause, str) or not clause.strip():
             continue
-        if not isinstance(quote, str) or not module.plain(quote) or not isinstance(clause, str) or not clause.strip():
+        # 待核条目的页码可能填错，已验证块号和原句可用于回填准确位置。
+        anchors = {k: location[k] for k in ('block', 'block_ids') if k in location}
+        blocks = anchored_quote(module, indices[source], component, anchors, quote)
+        if not blocks:
             continue
-        block_id = location['block']
-        block = blocks[source].get(block_id)
-        if block_id not in scopes[source][component] or not block or module.plain(quote) not in module.plain(block['text']):
-            continue
-        # 生成的差异引用同一个已核实正文块，定位从索引回填，避免沿用模型给错的页号。
+        block = blocks[0]
+        position = {k: block[k] for k in ('page', 'paragraph', 'cell') if k in block}
+        position.update(block=block['id'], md_lines=[block['md_lines'][0], blocks[-1]['md_lines'][1]])
+        if len(blocks) > 1:
+            position['block_ids'] = [b['id'] for b in blocks]
         candidates[row['id']] = {
             'id': row['id'], 'component': component, 'kind': kind, 'clause': clause,
-            f'{source}_location': {k: block[k] for k in ('page', 'paragraph', 'cell', 'md_lines') if k in block}
-                                  | {'block': block_id},
-            f'{source}_quote': block['text'], f'{other}_location': {'section': component}, f'{other}_quote': '',
+            f'{source}_location': position,
+            f'{source}_quote': '\n'.join(b['text'] for b in blocks),
+            f'{other}_location': {'section': component}, f'{other}_quote': '',
             'change_quote': quote, 'description': row['description'],
         }
     return candidates
@@ -333,6 +413,9 @@ def reconcile_reverse(out, module, indices, before, after, pending_candidates=No
                     # 修正只涉及展示证据，候选编号、类型和组成仍由验收流程控制。
                     updated = dict(record)
                     evidence = check.get('evidence')
+                    if check.get('change_scope') == 'paired_text':
+                        updated.update(kind='fixed_change', description=check['reason'])
+                        audit.append({'action': 'reverse_paired_text_confirmed', 'id': ident})
                     if isinstance(evidence, dict):
                         for field in ('clause', 'template_quote', 'contract_quote'):
                             if isinstance(evidence.get(field), str) and evidence[field].strip():
@@ -348,15 +431,16 @@ def reconcile_reverse(out, module, indices, before, after, pending_candidates=No
                     if confirmed:
                         other = check['side']
                         updated['description'] = check['reason']
-                        updated.setdefault(f'{other}_location', {'section': record['component'],
-                                                                 'absence_evidence': check['reason']})
-                        updated[f'{other}_location'] = {**updated[f'{other}_location'],
-                                                        'absence_evidence': check['reason']}
+                        if updated['kind'] != 'fixed_change':
+                            updated[f'{other}_location'] = {**updated[f'{other}_location'],
+                                                            'absence_evidence': check['reason']}
                         result['differences'].append(updated)
                     else:
                         result['exclusions'].append({**record, 'reason': check['reason']})
                     audit.append({'action': 'reverse_pending_' + decision, 'id': ident})
                 continue
+            except ReverseEvidenceError as error:
+                reason = str(error)
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 reason = '反向核查的方向、范围、回执或完整性未通过核验'
         result['differences'] = [r for r in result['differences'] if r['id'] != ident]
@@ -427,8 +511,11 @@ def merge_reports(reports, indices, module, incomplete=()):
             merged['status'] = 'partial'
     for component in incomplete:
         merged['coverage'].append({'component': component, 'description': '该组成尚未完成审查，当前结果仅覆盖已交付部分。'})
+    # 仅标题的实际附件已满足清单核查；缺页和其他正文缺口继续反映到总状态。
     if incomplete or any(not x.get('confirmed') or x.get('extraction_status')!='complete' or x['unavailable'] or
-                         any(n['status']!='正文已提取' for n in x['nodes']) for x in indices.values()):
+                         any(n.get('missing_pages') or (n['status'] != '正文已提取'
+                             and (n['component'], n['status']) != ('附件', '仅标题')) for n in x['nodes'])
+                         for x in indices.values()):
         merged['status'] = 'partial'
     result, audit = normalize_attachments(merged, module, indices)
     validate_report(result)
@@ -566,12 +653,12 @@ async def _review(invoke, task, args, log, repair=None):
                     component=component, reason_code='budget_exhausted')
         else:
             message = f'''本阶段只审查{component}。阅读材料路径和模式见 {out/'materials-state.json'}。
-先读各侧目录，再读该组成正文。若某侧目录路径为空，直接使用任务中的原件路径和Skill工具补读该侧，不因目录缺失停止整组。confirmed=false时从全文.md、候选标题和原页号自主查找该组成，记录归属缺口。
+先读各侧目录，再读该组成正文。目录部分降级时使用已保留的节点，并从全文或原件补读 scope_gaps 中的组成。某侧目录路径为空时直接使用原件路径和Skill工具补读该侧。
 协议书完整核查并回读重点清单。协议书只比较引用文字，整份附件增减与附件表格字段交给附件阶段。
-附件逐份核清单，表格仅比较字段名。实际附出的空白表或仅标题的保函仍计入清单。清单核实后，无同用途对应项时逐份写 attachment_added 或 attachment_missing 候选到 differences，供反向阶段核查。担保约定为“不要求”或“/”不取消清单差异。回读全文中节点首尾相邻块，避免截掉续文。附件正文缺口另记 coverage/pending。只有清单边界、归属或用途对应本身不明确时，才将附件增减列为待核。通用条款已核实未附正文时记录覆盖缺口后结束该组成。
+附件差异仅报告清单增减和表格固定字段名变化，普通正文用于核实归属、用途和位置。实际附出的空白表或仅标题的保函仍计入清单。清单核实后，无同用途对应项时逐份写 attachment_added 或 attachment_missing 候选到 differences，供反向阶段核查。担保约定为“不要求”或“/”不取消清单差异。回读全文中节点首尾相邻块，避免截掉续文。附件正文缺口另记 coverage/pending。只有清单边界、归属或用途对应本身不明确时，才将附件增减列为待核。通用条款已核实未附正文时记录覆盖缺口后结束该组成。
 先应用模板下划线和语义填写排除，再比固定内容。纯全半角、无影响的纯编号、同格换行均忽略。
 同段有多项变化时分别登记，可共用完整引文。总价下的不含税金额、税额及所列税率若仅说明填入总价的构成，可记 exclusions。段末独立的税率调整或付款规则单独判断，字段名改写单独登记。
-固定句疑似增删但尚待对方回查时，可在 pending 独立登记 id、description、clause、component、candidate_kind（clause_added 或 clause_deleted）、candidate_quote（实际变化原句），并在存在该句的一侧的 contract_location 或 template_location 写入 block。请使用目录索引中属于该组成的正文块编号。
+双方同一位置有对应原文且仅局部文字改写，使用 fixed_change。固定句疑似整项增删且尚待回查时，可在 pending 登记 id、description、clause、component、candidate_kind、candidate_quote，以及原句所在侧 location 的 block 或连续 block_ids。
 双向逐项核对双方对应小节、角色下的固定字段及前后原文。新增删除在本组成初审后立即反查。写 {folder/'comparison.json'}，用1.0五数组，本阶段id以{key}-开头。
 coverage声明component={component}，记录范围、已核实部分及缺口。及时保存，完成后回读。'''
             await stage(key, message)
@@ -595,8 +682,9 @@ coverage声明component={component}，记录范围、已核实部分及缺口。
             returned = await stage(reverse_stage, f'''候选在 {folder/'comparison.json'}。核查 differences 中的增删候选 {json.dumps(candidates)}，以及 pending 中的可定位增删候选 {json.dumps(list(pending_candidates))}。
 双方实际材料路径见materials-state.json。新增查模板，删除查合同，附件增减查附件范围。
 用 {script} --package 对方材料路径 --component 对应组成 --search 原句或片段 --result 新回执文件检索，并回读MD上下文。
-同一查询和范围可复用真实回执。零命中需结合范围完整性。未确认范围时只将该条转pending，其他固定差异保留。
-保存 {folder/'reverse_checks.json'}，结构{{"checks":[{{"id":"候选id","side":"template或contract","component":"对应组成","searched_nodes":["对方组成全部节点id"],"decision":"confirmed/withdrawn/unresolved","reason":"核查依据","searches":[脚本完整回执]}}]}}。
+同一查询和范围可复用真实回执。整项增删须覆盖缺失侧对应范围，允许补查其他组成；零命中结合范围和邻文解释。
+保存 {folder/'reverse_checks.json'}，结构{{"checks":[{{"id":"候选id","side":"template或contract","component":"对应组成","searched_nodes":["实际查过的节点id"],"decision":"confirmed/withdrawn/unresolved","reason":"核查依据","searches":[脚本完整回执]}}]}}。
+发现候选其实是双方同一小节、同一角色的局部固定文字改写时，用 change_scope=paired_text，evidence 提供双方原文及已核实的 block 或连续 block_ids；宿主核对后按 fixed_change 交付。附件仍按清单和表格字段名口径判断。
 pending 候选按 candidate_kind 指示查询方向，确认或撤回时至少提供一次对应组成内的脚本回执。自行选择查询词并结合上下文判断，可补充跨组成检索。此类候选只写回执，宿主据此处理结果。证据不足时记 unresolved 并写明缺口。
 确认候选时，在回执的 evidence 对象记录发现需要修正的 clause、template_location、template_quote、contract_location、contract_quote，宿主验收后回写。核对双方引文、位置和标题。缺失侧以同小节、同角色的相邻原文定位。对原 differences 候选更新 {folder/'comparison.json'} 中错位的条款标题、位置和引文，撤回误报留exclusions，其他记录保留。结束后回读。''')
         final = await load_report(folder/'comparison.json', component, reverse_stage) if returned else merged
@@ -608,7 +696,9 @@ pending 候选按 candidate_kind 指示查询方向，确认或撤回时至少�
         log(2, '已核对增删待核项的交付状态', 'structured.reverse_reconciled', stage=reverse_stage,
             confirmed=sum(r['id'] in pending_candidates for r in final['differences']),
             unresolved=sum(r['id'] in pending_candidates for r in final['pending']),
-            withdrawn=sum(r['action'] == 'reverse_pending_withdrawn' for r in audit))
+            withdrawn=sum(r['action'] == 'reverse_pending_withdrawn' for r in audit),
+            paired_text=sum(r['action'] == 'reverse_paired_text_confirmed' for r in audit),
+            unverified=sum(r['action'] == 'reverse_to_pending' for r in audit))
         reports[key] = final
         dump(folder/'comparison.confirmed.json', final)
         dump(folder/'reverse_validation.json', audit)

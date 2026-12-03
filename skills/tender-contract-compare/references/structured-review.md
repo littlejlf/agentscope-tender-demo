@@ -53,7 +53,7 @@ confirmed-evidence/仅确认节点的过滤证据
 
 每个节点MD保留原物理页/Word段落及全文行号锚点。协议书重点.md显式列出短说明、字段及邻近正文的定位，不能代替协议书全文。附件表格原样保留或保留Word单元格行列，字段范围由模型判断；非表格正文只作身份和位置证据，不能扩大比较口径。
 
-目录 confirmed只说明范围已由Agent声明核实，不证明所有文字识别无误。原提取status为partial、未附组成或节点有缺口时，宿主总报告保持partial，不能据MD生成成功宣称已核无差异。
+目录 `confirmed` 说明范围已由 Agent 声明核实。原提取为 `partial`、组成未附或仍有范围缺口时，总报告保持 `partial`。已核实的仅标题附件可完成清单核对，该状态本身无须标记报告不完整。
 
 ## 3. 分阶段审查
 
@@ -67,7 +67,7 @@ confirmed-evidence/仅确认节点的过滤证据
 
 新增到模板侧检索，删除到合同侧检索；附件增减同样核查。限定已确认组成，使用原句与关键词，多种合理写法结合标题、改号及上下文回读。不要以全卷相同字符串自动判等，也不要以零命中直接断言不存在。
 
-每项独立变化单列。可定位的疑似正文增删，在 `pending` 保留 `id`、`description`、`component`、`clause`、`candidate_kind`（`clause_added` 或 `clause_deleted`）、`candidate_quote`（本条变化的实际原句）及原句所在侧的 `contract_location.block` 或 `template_location.block`。普通待核项可照常撰写。宿主只受理在对应组成正文块中找到的候选原句，并与 `differences` 的增删候选在同一阶段核查。
+每项独立变化单列。可定位的疑似正文增删，在 `pending` 保留 `id`、`description`、`component`、`clause`、`candidate_kind`（`clause_added` 或 `clause_deleted`）、`candidate_quote` 及原句所在侧的定位。定位用 `block` 或同一节点内连续的 `block_ids`，宿主用已核实索引回填页号、段落及 MD 行号。
 
 对这类待核候选，Agent 在 `reverse_checks.json` 用原编号填写回执。确认或撤回时至少提供一次对应组成内的真实回执，查询词由 Agent 自行选择。跨组成检索可作为补充，结合命中位置和上下文给出判断。宿主根据回执把确认项移入 `differences`、撤回项移入 `exclusions`。选择 `unresolved` 时，说明证据缺口，宿主将理由写入原待核项的 `verification_note`。缺少有效回执时也保留原待核记录。
 
@@ -77,7 +77,7 @@ python <Skill>/scripts/review_materials.py --package <对方正式材料目录> 
 
 回执含query、component、阅读材料摘要、命中block、MD行号和PDF页号。用原生文件工具读取回执和相邻MD正文，查询与原文不输出控制台。没有命中也正常生成空hits，不表示工具失败或审查完成。
 
-reverse_checks.json中每个原增删候选及最终新增增删候选保留：id、side（template/contract）、component、searched_nodes（该侧组成全部节点id）、decision（confirmed/withdrawn/unresolved）、reason、searches（脚本实际返回的JSON回执）。撤销的候选也保留记录，不覆盖原合并快照。
+`reverse_checks.json` 每条保留 `id`、`side`、`component`、`searched_nodes`、`decision`、`reason` 和真实脚本回执 `searches`。整项增删须覆盖缺失侧实际相关组成，补查的其他节点可以保留。发现是同一位置的局部改写时，在确认回执中写 `change_scope=paired_text`，并在 `evidence` 提供双方的引文和已核实块号。宿主核验双方定位后按 `fixed_change` 交付。撤销的候选保留原记录。
 
 宿主核验来源摘要、目录范围和检索回执。正文条款的增删需要核实对应正文范围。附件增减需要核实对应附件清单，归属已确认且无缺页的实际标题页可以参与清单核查。发现目录漏纳续文时，回读全文核实边界。仅有引用、清单范围未确认或存在未核实缺页时，记录具体缺口。Agent须回读上下文判断用途是否对应。
 
@@ -90,7 +90,7 @@ materials.received/written/searched为INFO，附trace、耗时及blocks/nodes/co
 
 ## 6. 失败降级与可交付性
 
-结构化宿主按“健壮性”处理局部异常。目录不存在、范围冲突或摘要暂不可用时，先保留不可用状态并继续调用组成阶段，Agent可从原件路径或全文材料补读。父子重叠由脚本拆分，跨组成冲突降级为全文阅读，不能据此确认新增或删除。
+目录降级时保留能独立核实的节点，`scope_gaps` 记录范围待补的组成。可在保留的节点内查找原文，回执中的 `scope_confirmed=false` 提醒检索覆盖不完整。待补范围由 Agent 回读全文或原件，整项增删需要足以证明缺失的范围。
 
 经核实只有引用或原件未附的组成，在各侧范围声明的 `unavailable` 中单独登记一次，写明原件依据。目录因其他组成的范围冲突降级时，宿主仍可保存这类无冲突的缺失声明，将该组成记为覆盖缺口。未核实的范围仍从全文或原件回读。
 

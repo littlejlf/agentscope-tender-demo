@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 import traceback
-from collections import defaultdict
+from collections import Counter
 from html import escape
 from pathlib import Path
 from time import monotonic
@@ -12,8 +12,8 @@ from time import monotonic
 from httpx import TimeoutException
 from openai import APITimeoutError
 
-from fill_filter import (MarkedText, digest, fold_char, load_units, locate,
-                         mark_template_quote, norm, source_position, unit)
+from fill_filter import (MarkedText, contract_anchor_rows, digest, fold_char, load_units, locate,
+                         mark_template_quote, norm, quote_exists, source_position, unit)
 from execution_trace import trace_stage
 from review_contract import COMPONENTS, validate_report
 
@@ -38,7 +38,7 @@ def raw_quote(value):
     return ''.join(parser.raw) if not parser.unsupported else ''
 
 
-def contract_units(contract, positions, out, skill):
+def contract_units(contract, positions, out, skill, *, exact=False):
     """从合同原件或本轮已验证的 DOC 转换读取指定位置和相邻原行。"""
     rows = {}
     if contract.suffix.lower() == '.pdf':
@@ -56,7 +56,8 @@ def contract_units(contract, positions, out, skill):
         paragraphs = {p['paragraph']: p['text'] for p in data['paragraphs']}
         for key, number in positions:
             if key == 'paragraph':
-                rows[key, number] = [paragraphs.get(i, '') for i in range(max(1, number-2), number+9)]
+                neighbors = [number] if exact else range(max(1, number-2), number+9)
+                rows[key, number] = [paragraphs.get(i, '') for i in neighbors]
     return {pos: [unit(escape(text, quote=False), {pos[0]: pos[1]}) for text in texts if text.strip()]
             for pos, texts in rows.items()}
 
@@ -114,37 +115,46 @@ def allowed_fill(found, target, start, stop):
     return True
 
 
-def build_candidates(report, evidence, contract, out, skill):
+def build_candidates(report, evidence, contract, out, skill, *, contract_blocks=None):
     """只发送定位成功且规则允许复核的局部引文，超预算候选保持原样。"""
     records = [item for item in report['differences'] if item['kind'] in TEXT_KINDS]
-    positions = {pos for item in records if (pos := source_position(item['contract_location']))}
-    if not records or not evidence or not positions:
+    if not records or not evidence:
         return [], 0
+    anchored = {item['id']: contract_anchor_rows(item['contract_location'], contract_blocks) for item in records}
+    positions = {pos for item in records if anchored[item['id']] is None
+                 and (pos := source_position(item['contract_location']))}
+    anchored_positions = {source_position(block) for blocks in anchored.values() for block in blocks or ()}
     template = load_units(evidence)
     marks = pdf_literal_marks(evidence)
-    signed = contract_units(contract, positions, out, skill)
-    by_position = defaultdict(list)
+    signed = contract_units(contract, positions, out, skill) if positions else {}
+    exact = contract_units(contract, anchored_positions, out, skill, exact=True) if anchored_positions else {}
     template_offsets = {id(row): index for index, row in enumerate(template)}
-    for row in template:
-        location = row['location']
-        by_position[source_position(location)].append(row)
     candidates, omitted, size = [], 0, 0
     for item in records:
-        tpl_pos = source_position(item['template_location'])
-        con_pos = source_position(item['contract_location'])
-        if not tpl_pos or not con_pos:
-            continue
-        tpl_rows = by_position[tpl_pos]
-        con_rows = signed.get(con_pos, [])
         tpl_quote = raw_quote(item['template_quote']).strip()
         con_quote = raw_quote(item['contract_quote']).strip()
         width_only = (tpl_quote != con_quote and
                       ''.join(map(fold_char, tpl_quote)) == ''.join(map(fold_char, con_quote)))
-        found = locate(item, tpl_rows, allow_short=width_only)
-        actual = locate({'template_location': item['contract_location'], 'template_quote': item['contract_quote']},
+        blocks = anchored[item['id']]
+        con_pos = source_position(item['contract_location'])
+        con_rows = signed.get(con_pos, [])
+        if blocks is not None:
+            if not blocks:
+                continue
+            block_positions = list(dict.fromkeys(source_position(block) for block in blocks))
+            original = [row['text'] for pos in block_positions for row in exact.get(pos, [])]
+            if not quote_exists(con_quote, original, allow_short=width_only):
+                continue
+            con_pos = block_positions[0]
+            con_rows = [unit(block['text'], {con_pos[0]: con_pos[1]}) for block in blocks]
+        if not con_pos:
+            continue
+        found = locate(item, template, allow_short=width_only)
+        actual = locate({'template_location': {con_pos[0]: con_pos[1]}, 'template_quote': item['contract_quote']},
                         con_rows, allow_short=width_only)
         if not found or not actual:
             continue
+        tpl_pos = source_position(found['rows'][0]['location'])
         reason, mark_id = None, None
         t_raw, c_raw = ''.join(tpl_quote.split()), ''.join(con_quote.split())
         if (width_only and
@@ -181,20 +191,32 @@ def build_candidates(report, evidence, contract, out, skill):
     return candidates, omitted
 
 
-def apply_exclusions(report, candidates, response):
+def apply_exclusions(report, candidates, response, *, rejections=None):
     """验收模型的定向排除清单，保留全部原始证据及未排除记录。"""
     allowed = {row['id']: row for row in candidates}
     if not isinstance(response, dict) or set(response) != {'exclude'} or not isinstance(response['exclude'], list):
         raise ValueError('复核输出不是排除清单')
+    if rejections is None:
+        rejections = []
+    counts = Counter(row['id'] for row in response['exclude'] if isinstance(row, dict)
+                     and isinstance(row.get('id'), str))
     removed = {}
     for row in response['exclude']:
         if not isinstance(row, dict) or set(row) != {'id', 'reason', 'evidence'} or not isinstance(row['id'], str):
-            raise ValueError('复核条目格式无效')
+            rejections.append({'reason': 'invalid_entry'})
+            continue
         ident = row['id']
-        if (ident not in allowed or ident in removed or row['reason'] != allowed[ident]['allowed_reason'] or
+        if ident not in allowed:
+            rejections.append({'reason': 'unknown_candidate'})
+            continue
+        if (counts[ident] > 1 or row['reason'] != allowed[ident]['allowed_reason'] or
                 not isinstance(row['evidence'], str) or not 1 <= len(row['evidence'].strip()) <= 400):
-            raise ValueError('复核条目不在证据许可范围')
+            rejections.append({'id': ident, 'reason': 'duplicate_candidate' if counts[ident] > 1
+                               else 'invalid_reason_or_evidence'})
+            continue
         removed[ident] = row
+    if not removed:
+        return []
     kept, decision_log = [], []
     existing = {row.get('id') for name in ('differences', 'pending', 'exclusions')
                 for row in report[name] if isinstance(row, dict) and isinstance(row.get('id'), str)}
@@ -262,17 +284,18 @@ def balance_report_quotes(report):
     return repairs
 
 
-async def review_once(report, evidence, args, model, log, remaining):
+async def review_once(report, evidence, args, model, log, remaining, *, contract_blocks=None):
     """在现有时限内复核一次。不可用或验收失败时交付既有结果。"""
     started = monotonic()
-    ledger = {'status': 'skipped', 'candidate_ids': [], 'omitted_by_limit': 0, 'decisions': []}
+    ledger = {'status': 'skipped', 'candidate_ids': [], 'omitted_by_limit': 0, 'decisions': [], 'rejected_entries': []}
     if remaining <= 0 or getattr(model, 'review_requests', 0) >= args.max_iters:
         ledger['reason'] = 'budget_exhausted'
     elif not evidence:
         ledger['reason'] = 'template_evidence_unavailable'
     else:
         try:
-            candidates, ledger['omitted_by_limit'] = build_candidates(report, evidence, args.contract, args.out, args.skill)
+            candidates, ledger['omitted_by_limit'] = build_candidates(report, evidence, args.contract, args.out, args.skill,
+                                                                      contract_blocks=contract_blocks)
             ledger['candidate_ids'] = [row['id'] for row in candidates]
             budget = min(60, remaining - (monotonic()-started))
             if not candidates or budget <= 0:
@@ -290,8 +313,12 @@ async def review_once(report, evidence, args, model, log, remaining):
                 if text.startswith('```json') and text.endswith('```'):
                     text = text[7:-3].strip()
                 try:
-                    ledger['decisions'] = apply_exclusions(report, candidates, json.loads(text))
-                    ledger['status'] = 'completed'
+                    rejected = ledger['rejected_entries']
+                    ledger['decisions'] = apply_exclusions(report, candidates, json.loads(text), rejections=rejected)
+                    if rejected and not ledger['decisions']:
+                        ledger.update(status='invalid_response', reason='all_exclusion_entries_rejected')
+                    else:
+                        ledger['status'] = 'completed'
                 except (ValueError, TypeError):
                     ledger.update(status='invalid_response', reason='invalid_exclusion_list')
         except asyncio.CancelledError:
@@ -316,6 +343,6 @@ async def review_once(report, evidence, args, model, log, remaining):
     log(3, messages[status], 'final_review.' + status, 'INFO' if status in ('completed', 'skipped') else 'WARN',
         reason=ledger.get('reason', ''), error_type=ledger.get('error_type', ''), safe_stack=ledger.get('safe_stack', ''),
         candidates=len(ledger['candidate_ids']), excluded=len(ledger['decisions']),
-        omitted=ledger['omitted_by_limit'], review_elapsed_ms=elapsed)
+        rejected=len(ledger['rejected_entries']), omitted=ledger['omitted_by_limit'], review_elapsed_ms=elapsed)
     ledger['elapsed_ms'] = elapsed
     return ledger

@@ -68,6 +68,32 @@ def unit(markup, location):
             "unsupported": parsed.unsupported, "location": location, "markup": markup}
 
 
+def block_references(location, known_blocks):
+    """读取同侧索引中的连续块，支持显式列表或单块/起止块。"""
+    if not isinstance(location, dict):
+        return ()
+    ids = location.get('block_ids')
+    if ids is None:
+        reference = location.get('block')
+        match = re.fullmatch(r'(B\d{6})(?:[-–—](B\d{6}))?', reference) if isinstance(reference, str) else None
+        if not match:
+            return ()
+        start = int(match[1][1:])
+        end = int((match[2] or match[1])[1:])
+        if not 0 <= end - start < len(known_blocks):
+            return ()
+        ids = [f'B{i:06}' for i in range(start, end + 1)]
+    if (not isinstance(ids, list) or not ids or not all(isinstance(b, str) and b in known_blocks
+                                                       and re.fullmatch(r'B\d{6}', b) for b in ids)
+            or any(int(b[1:]) != int(a[1:]) + 1 for a, b in zip(ids, ids[1:]))):
+        return ()
+    return tuple(ids)
+
+
+def has_block_reference(location):
+    return isinstance(location, dict) and ('block_ids' in location or 'block' in location)
+
+
 def quote_text(value):
     """报告引文可带u展示标记，但排除掩码始终只取原提取证据。"""
     # 报告截断时展示标签可能失配，文本仍须回查原件；原提取标记保持严格解析。
@@ -107,15 +133,23 @@ def load_units(path):
         meta = json.loads(meta_path.read_text(encoding="utf-8-sig")) if meta_path.exists() else {}
         uncertain = {p.get("page") for p in meta.get("pages", []) if p.get("source") == "vector_outlines" or
                      any(mark.get("requires_review") for mark in p.get("underlines", []))}
-        for page, body in pages:
+        anchors = meta.get('scope_blocks', [])
+        mapped = len(anchors) == len(pages) and all(a.get('page') == int(p) for a, (p, _) in zip(anchors, pages))
+        for i, (page, body) in enumerate(pages):
             for line_no, line in enumerate(body.splitlines(), 1):
                 if line.strip():
-                    entry = unit(line, {"page": int(page), "line": line_no})
+                    location = {"page": int(page), "line": line_no}
+                    if mapped:
+                        anchor = anchors[i]
+                        location.update(block=anchor['id'], node=anchor.get('node'),
+                                        next_unverified=bool(anchor.get('next_unverified')))
+                    entry = unit(line, location)
                     entry["unsupported"] |= int(page) in uncertain
                     rows.append(entry)
         return rows
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     rows = []
+    anchors = {b['paragraph']: b for b in data.get('scope_blocks', []) if 'paragraph' in b}
     for p in data.get("paragraphs", []):
         text = p["text"]
         mask = [False] * len(text)
@@ -129,22 +163,48 @@ def load_units(path):
             mask[start:end] = [True] * (end-start)
         chars = [(fold_char(c), m) for c, m in zip(text, mask) if not c.isspace()]
         # 表格段落仅用于定位，不自动过滤；合并格和层级需另行核实。
+        location = {"paragraph": p.get("paragraph")}
+        anchor = anchors.get(p.get('paragraph'))
+        if anchor:
+            location.update(block=anchor['id'], node=anchor.get('node'),
+                            next_unverified=bool(anchor.get('next_unverified')))
         rows.append({"text": "".join(c for c, _ in chars), "mask": [m for _, m in chars],
                      "unsupported": doubtful or bool(p.get("location")),
-                     "location": {"paragraph": p.get("paragraph")}, "markup": text})
+                     "location": location, "markup": text})
     return rows
+
+
+def continuous_rows(rows):
+    """有来源块的片段只能跨同一节点中连续保留的正文。"""
+    anchors = [(r['location']['block'], r['location'].get('node'))
+               for r in rows if 'block' in r['location']]
+    return all(a_node == b_node and int(b[1:]) - int(a[1:]) in (0, 1)
+               for (a, a_node), (b, b_node) in zip(anchors, anchors[1:]))
 
 
 def locate(record, rows, *, allow_short=False):
     """限定物理页或段落精确唯一定位，允许带锚点的长片段，拒绝短值猜测。"""
-    position = source_position(record.get("template_location", {}))
-    if position is None:
-        return None
-    key, number = position
+    location = record.get("template_location", {})
+    position = source_position(location)
     quote = quote_text(record.get("template_quote", ""))
-    if type(number) is not int or not quote:
+    if not quote:
         return None
-    candidates = [r for r in rows if r["location"].get(key) == number]
+    known = {r['location']['block']: r['location'] for r in rows if 'block' in r['location']}
+    anchors = block_references(location, known)
+    if known and has_block_reference(location):
+        if not anchors or (position and known[anchors[0]].get(position[0]) != position[1]):
+            return None
+        first = known[anchors[0]]
+        if any(known[b].get('node') != first.get('node') for b in anchors):
+            return None
+        positions = {source_position(known[b]) for b in anchors}
+        candidates = [r for r in rows if source_position(r['location']) in positions
+                      and r['location'].get('node') == first.get('node')]
+    elif position:
+        key, number = position
+        candidates = [r for r in rows if r['location'].get(key) == number]
+    else:
+        return None
     joined=''.join(r['text'] for r in candidates);mask=[m for r in candidates for m in r['mask']]
     offsets=[];cursor=0
     for r in candidates:offsets.append((cursor,cursor+len(r['text']),r));cursor+=len(r['text'])
@@ -155,7 +215,9 @@ def locate(record, rows, *, allow_short=False):
         complete=''.join(r['text'] for r in selected)==quote
         # 短值通常不能独立定位；纯宽度复核可在位置内唯一命中后再核对原始字符。
         anchored=len(quote)>=6 and (bool(re.search(r'[:：]',quote)) or (len(quote)>=16 and len(re.findall(r'[\u3400-\u9fff]',quote))>=4))
-        if selected and (complete or anchored or allow_short) and not any(r['unsupported'] for r in selected):
+        if (selected and (complete or anchored or allow_short) and not any(r['unsupported'] for r in selected)
+                and continuous_rows(selected)
+                and (not anchors or all(r['location'].get('block') in anchors for r in selected))):
             hits.append({'text':quote,'mask':mask[start:end],'rows':selected,'quote_offset':start,
                          'position_rows': offsets, 'position_text': joined, 'position_mask': mask})
         start+=1
@@ -176,6 +238,20 @@ def source_position(location):
     return None
 
 
+def contract_anchor_rows(location, blocks):
+    """对已核验的合同块号绑定原位置；没有块证据时沿用直接读合同的路径。"""
+    if not blocks or not has_block_reference(location):
+        return None
+    anchors = block_references(location, blocks)
+    if not anchors:
+        return []
+    selected = [blocks[b] for b in anchors]
+    position = source_position(location)
+    if position and selected[0].get(position[0]) != position[1]:
+        return []
+    return selected
+
+
 def contract_text(path, evidence_root=None, skill=None):
     """从合同原件核对引文确实存在；不使用合同下划线决定排除边界。"""
     if path.suffix.lower() == ".docx":
@@ -191,12 +267,13 @@ def contract_text(path, evidence_root=None, skill=None):
     return []
 
 
-def quote_exists(quote, lines):
+def quote_exists(quote, lines, *, allow_short=False):
     target = norm(quote)
     if not target:
         return False
     hits = 0
-    anchored=len(target)>=6 and (bool(re.search(r'[:：]',target)) or (len(target)>=16 and len(re.findall(r'[\u3400-\u9fff]',target))>=4))
+    anchored=allow_short or (len(target)>=6 and
+                            (bool(re.search(r'[:：]',target)) or (len(target)>=16 and len(re.findall(r'[\u3400-\u9fff]',target))>=4)))
     for start in range(len(lines)):
         first=lines[start]
         if first==target:hits+=1
@@ -242,7 +319,7 @@ def changes_inside(changes, mask):
 
 
 def align_quote_continuations(found, target, changes):
-    """用同页或同段的紧邻原文补齐引文首尾，仅纳入逐字相符的续文。"""
+    """补齐同一节点中逐字相符的紧邻续文。"""
     source = found['text']
     start = found['quote_offset']
     end = start + len(source)
@@ -261,20 +338,23 @@ def align_quote_continuations(found, target, changes):
         return None
     lower, upper = start - left, end + right
     selected = [row for a, b, row in found['position_rows'] if a < upper and b > lower]
-    if any(row['unsupported'] for row in selected):
+    if any(row['unsupported'] for row in selected) or not continuous_rows(selected):
         return None
     # 续文字面一致时只移除对应的首尾插入操作，保留其余实际改动的匹配位置。
     shifted = [(tag, at + left, until + left, begin, stop) for tag, at, until, begin, stop in retained]
     return shifted, found['position_mask'][lower:upper], selected, (left, right)
 
 
-def decision(record, rows, signed_lines, blanks):
+def decision(record, rows, signed_lines, blanks, contract_blocks=None):
     """变化全部位于确定填写区才排除；插入边界和混合变化保持原记录。"""
     found = locate(record, rows)
     if not found:
         return "keep_unlocated_or_ambiguous", None
     target = quote_text(record.get("contract_quote", ""))
     if target is None:return "keep_contract_quote_unverified",None
+    anchored = contract_anchor_rows(record['contract_location'], contract_blocks)
+    if anchored is not None and not quote_exists(target, [quote_text(b['text']) or '' for b in anchored]):
+        return "keep_contract_quote_unverified", None
     if not quote_exists(target, signed_lines):
         return "keep_contract_quote_unverified", None
     source, mask = found["text"], found["mask"]
@@ -306,7 +386,8 @@ def decision(record, rows, signed_lines, blanks):
         # “无”可能恰好断行，下一行继续“异议”等正文；没有句末锚点时仅接受文末或明确下一字段。
         row_index = rows.index(found["rows"][0])
         following = rows[row_index+1] if row_index+1 < len(rows) else None
-        if following and not re.match(r"[^:：。；;]{1,80}[:：]", following["text"]):
+        if (found["rows"][0]['location'].get('next_unverified')
+                or following and not re.match(r"[^:：。；;]{1,80}[:：]", following["text"])):
             placeholder = None
     if placeholder:
         proof["semantic_placeholder"] = placeholder
@@ -325,7 +406,7 @@ def decision(record, rows, signed_lines, blanks):
     return "keep_fixed_or_mixed_change", proof
 
 
-def filter_report(report, evidence, contract, blanks=(), evidence_root=None, skill=None):
+def filter_report(report, evidence, contract, blanks=(), evidence_root=None, skill=None, contract_blocks=None):
     """保留全部原始记录与决策，P仅在同一页/段落及双方引文完全一致时联动排除。"""
     validate_report(report)
     result = deepcopy(report)
@@ -335,7 +416,8 @@ def filter_report(report, evidence, contract, blanks=(), evidence_root=None, ski
     existing = {x.get("id") for name in ("differences", "pending", "exclusions") for x in report[name]}
     for item in report["differences"]:
         # 模型可能把值改为/标成条款删除；依据双方完整原文及固定锚点判断，不能由kind决定绕过过滤。
-        reason, proof = decision(item, rows, signed, blanks) if item["kind"] in {"fixed_change", "clause_added", "clause_deleted"} else ("keep_non_text_change", None)
+        reason, proof = (decision(item, rows, signed, blanks, contract_blocks)
+                         if item["kind"] in {"fixed_change", "clause_added", "clause_deleted"} else ("keep_non_text_change", None))
         audit.append({"id": item["id"], "reason": reason, "proof": proof, "original_record": item})
         rendered = deepcopy(item)
         if proof and 'template_quote_display' in proof:
@@ -455,7 +537,7 @@ def discover_evidence(out, template, diagnostics=None, skill=None):
     return merged
 
 
-def finalize(out, contract, evidence=None, blank_path=None, skill=None):
+def finalize(out, contract, evidence=None, blank_path=None, skill=None, contract_blocks=None):
     """先保存原报告快照，再原子替换最终报告；不覆盖既有审计快照。"""
     report_path = out / "comparison.json"
     draft_path = out / "comparison.draft.json"
@@ -467,7 +549,8 @@ def finalize(out, contract, evidence=None, blank_path=None, skill=None):
                                          x.get("placeholder") not in ("", "/") or not x.get("evidence") or
                                          not (type(x.get("page")) is int or type(x.get("paragraph")) is int) for x in blanks):
         raise ValueError("已确认空栏配置无效")
-    final, audit = filter_report(report, evidence, contract, blanks, evidence_root=out, skill=skill)
+    final, audit = filter_report(report, evidence, contract, blanks, evidence_root=out, skill=skill,
+                                 contract_blocks=contract_blocks)
     with draft_path.open("xb") as stream:
         stream.write(report_path.read_bytes())
     ledger = {"report_sha256": digest(draft_path), "contract_sha256": digest(contract),

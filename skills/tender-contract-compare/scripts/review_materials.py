@@ -1,6 +1,7 @@
 """整理独立阅读材料与MD导航；范围由Agent确认，不执行条款配对或语义比较。"""
 
 import argparse
+from collections import Counter
 from hashlib import sha256
 from html import escape
 import json
@@ -223,6 +224,80 @@ def independent_absences(scope, blocks):
     return retained
 
 
+def recover_scope(scope, blocks, meta):
+    """验证并保留可独立定位的节点，受影响组成仍保留范围缺口。"""
+    absent = independent_absences(scope, blocks)
+    missing = {row['component'] for row in absent}
+    all_components = set(COMPONENTS)
+    if not isinstance(scope, dict) or scope.get('confirmed') is not True:
+        return [], absent, sorted(all_components - missing)
+    nodes = scope.get('nodes')
+    declarations = scope.get('unavailable', [])
+    if (not isinstance(nodes, list) or not isinstance(declarations, list)
+            or any(not isinstance(n, dict) or n.get('component') not in COMPONENTS
+                   for n in nodes + declarations)):
+        return [], absent, sorted(all_components - missing)
+
+    positions = {b['id']: i for i, b in enumerate(blocks)}
+    identities = Counter(n['id'] for n in nodes if isinstance(n.get('id'), str))
+    gaps = {row['component'] for row in declarations} - missing
+    intervals = {}
+    invalid = set()
+    for i, node in enumerate(nodes):
+        try:
+            start, end = positions[node['start']], positions[node['end']]
+            intervals[i] = (min(start, end), max(start, end))
+            if start > end or identities[node['id']] != 1:
+                invalid.add(i)
+        except (KeyError, TypeError):
+            invalid.add(i)
+    # 跨组成重叠的两侧都待核，任何一方都不能替代另一方的归属声明。
+    for i, (start, end) in intervals.items():
+        for j, (other_start, other_end) in intervals.items():
+            if j < i and nodes[i]['component'] != nodes[j]['component'] and max(start, other_start) <= min(end, other_end):
+                invalid.update((i, j))
+
+    def validate_subset(selected):
+        declared = {n['component'] for n in selected}
+        placeholder = [{'component': c, 'status': '未确认', 'reason': '本次仅验证选中节点'}
+                       for c in COMPONENTS if c not in declared]
+        normalized, _ = normalize_scope({'confirmed': True, 'nodes': selected, 'unavailable': placeholder}, blocks, meta)
+        return validate_scope(normalized, blocks, meta)[0]
+
+    valid = []
+    for i, node in enumerate(nodes):
+        if i not in invalid:
+            try:
+                validate_subset([node])
+                valid.append(node)
+                continue
+            except (ValueError, KeyError, TypeError, AttributeError):
+                pass
+        gaps.add(node['component'])
+
+    # 分组成重新整理同组成重叠。仅当前组成无法安全生成文件名或范围时才降级它。
+    recovered = []
+    for component in COMPONENTS:
+        selected = [n for n in valid if n['component'] == component]
+        if not selected:
+            continue
+        try:
+            recovered.extend(validate_subset(selected))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            gaps.add(component)
+    # 拆分后的子节点名称也可能撞上另一组成的原编号，避免覆盖已生成的正文文件。
+    normalized_ids = Counter(n['id'] for n in recovered)
+    gaps.update(n['component'] for n in recovered if normalized_ids[n['id']] > 1)
+    recovered = [n for n in recovered if normalized_ids[n['id']] == 1]
+    gaps.update(all_components - missing - {n['component'] for n in recovered})
+    return recovered, absent, sorted(gaps)
+
+
+def scope_confirmed(index, component):
+    """判断该组成目录边界是否已验证，区分可读的局部节点和完整范围。"""
+    return index['confirmed'] or ('scope_gaps' in index and component not in index['scope_gaps'])
+
+
 def build(extraction, out, scope_path=None):
     """生成新目录，索引锚点同时指向MD行号及原页；不覆盖原产物。"""
     if out.exists(): raise FileExistsError('阅读材料目录已存在')
@@ -230,6 +305,7 @@ def build(extraction, out, scope_path=None):
     scope = None
     scope_original = None
     audit = []
+    scope_gaps = None
     if scope_path:
         try:
             scope_original = json.loads(scope_path.read_text(encoding='utf-8-sig'))
@@ -240,7 +316,11 @@ def build(extraction, out, scope_path=None):
             scope = None
             audit = [{'action': 'unconfirmed_fulltext', 'reason': '目录范围无法可靠整理，保留原声明供模型核对'}]
     if scope is None:
-        nodes, unavailable = [], independent_absences(scope_original, blocks)
+        nodes, unavailable, scope_gaps = recover_scope(scope_original, blocks, meta)
+        if nodes:
+            audit = [{'action': 'retain_verified_nodes', 'component': c}
+                     for c in COMPONENTS if any(n['component'] == c for n in nodes)]
+            audit.extend({'action': 'scope_component_unconfirmed', 'component': c} for c in scope_gaps)
         audit.extend({'action': 'retain_independent_absence', 'component': x['component']} for x in unavailable)
     out.mkdir(parents=True)
     raw=out/'raw';raw.mkdir()
@@ -279,12 +359,21 @@ def build(extraction, out, scope_path=None):
            'confirmed':bool(scope),'nodes':nodes,'unavailable':unavailable,'blocks':blocks,
            'scope_adjustments':audit,
            'heading_candidates':[{'block_id':b['id'],'title':plain(b['text']),'kind':heading(b['text']),'md_lines':b['md_lines'],'page':b.get('page')} for b in blocks if heading(b['text'])]}
-    if scope:
+    if scope_gaps is not None:
+        index['scope_gaps'] = scope_gaps
+    if nodes or scope:
         # 最终过滤只绑定已确认的合同节点，探查目录和非合同章节不参与候选选择。
-        selected_ids={ident for n in nodes for ident in n['block_ids']}
+        owner = {ident: n['id'] for n in nodes for ident in n['block_ids']}
+        selected_ids = set(owner)
         selected=[b for b in blocks if b['id'] in selected_ids]
         evidence=out/'confirmed-evidence';evidence.mkdir()
         derived={**meta,'scope_derived_from':digest(raw/'extraction.json')}
+        derived['scope_blocks'] = [
+            {**{k: b[k] for k in ('id', 'page', 'paragraph') if k in b},
+             'node': owner[b['id']],
+             'next_unverified': i+1 < len(blocks) and blocks[i+1]['id'] not in selected_ids}
+            for i, b in enumerate(blocks) if b['id'] in selected_ids
+        ]
         derived.pop('conversion',None)
         if 'pages' in meta:
             evidence_lines=[]
@@ -302,7 +391,8 @@ def build(extraction, out, scope_path=None):
         archive.write_text(json.dumps(scope_original,ensure_ascii=False,indent=2),encoding='utf-8')
         index['scope_original_sha256'] = digest(archive)
     (out/'目录.json').write_text(json.dumps(index,ensure_ascii=False,indent=2),encoding='utf-8')
-    navigation=['# 阅读目录','', '已由Agent确认范围' if scope else '范围尚未确认：以下只是标题候选，不能据此认定新增或缺少。','']
+    navigation=['# 阅读目录','', '已由Agent确认范围' if scope else
+                '已保留可验证节点。范围待核：' + '、'.join(scope_gaps) + '。其余标题候选供回读。','']
     for n in nodes:
         navigation.append(f'- {n["component"]} / {n["title"]} / {n["status"]}：[正文]({n["file"]})；全文.md 行 {by_id[n["start"]]["md_lines"][0]}—{by_id[n["end"]]["md_lines"][1]}；PDF页 {n.get("expected_pages",[])}')
     if not scope:
@@ -314,7 +404,7 @@ def build(extraction, out, scope_path=None):
     return index
 
 
-def verify(package):
+def verify(package, *, check_node_files=True, check_filter_evidence=True):
     """回读原始证据及各MD摘要，拒绝源文、节点或过滤证据被替换。"""
     data=json.loads((package/'目录.json').read_text(encoding='utf-8-sig'))
     if digest(package/'全文.md')!=data['reading_sha256'] or digest(package/'raw/extraction.json')!=data['extraction_sha256']: raise MaterialValidationError('阅读材料或来源证据被修改')
@@ -329,27 +419,43 @@ def verify(package):
         if start<1 or end<start or end>len(reading) or '\n'.join(reading[start-1:end])!=block['text']:
             raise MaterialValidationError('MD行号与正文不一致')
     if data['confirmed']:
-        validate_scope({'confirmed':True,'nodes':data['nodes'],'unavailable':data['unavailable']},data['blocks'],meta)
+        nodes, _ = validate_scope({'confirmed':True,'nodes':data['nodes'],'unavailable':data['unavailable']},data['blocks'],meta)
+    elif data['unavailable'] or data['nodes'] or 'scope_gaps' in data:
+        archive = package/'scope.original.json'
+        scope = None
+        if data.get('scope_original_sha256'):
+            if not archive.is_file() or digest(archive) != data['scope_original_sha256']:
+                raise MaterialValidationError('已保留的范围缺少原声明或摘要不一致')
+            scope = json.loads(archive.read_text(encoding='utf-8-sig'))
+        if 'scope_gaps' in data:
+            nodes, absent, gaps = recover_scope(scope, expected, meta)
+            if data['unavailable'] != absent or data['scope_gaps'] != gaps:
+                raise MaterialValidationError('已保留的范围与原声明不一致')
+        else:
+            nodes = []
+            if not data.get('scope_original_sha256') or data['unavailable'] != independent_absences(scope, expected):
+                raise MaterialValidationError('已保留的未附声明与原声明不一致')
+    else:
+        nodes = []
+    file_keys = {'file', 'file_sha256'}
+    if ([{k: v for k, v in n.items() if k not in file_keys} for n in nodes] !=
+            [{k: v for k, v in n.items() if k not in file_keys} for n in data['nodes']]):
+        raise MaterialValidationError('节点与原范围不一致')
+    if check_node_files:
         for n in data['nodes']:
             file=(package/n['file']).resolve()
             if not file.is_relative_to(package.resolve()) or digest(file)!=n['file_sha256']:raise MaterialValidationError('节点正文路径越界或已被修改')
+    if check_filter_evidence and (nodes or data['confirmed']):
         file=(package/data['filter_evidence_file']).resolve()
         if not file.is_relative_to(package.resolve()) or digest(file)!=data['filter_evidence_sha256'] or digest(package/'confirmed-evidence/extraction.json')!=data['filter_metadata_sha256']:raise MaterialValidationError('范围绑定的过滤证据被修改')
-    elif data['unavailable']:
-        archive = package/'scope.original.json'
-        if not archive.is_file() or digest(archive) != data.get('scope_original_sha256'):
-            raise MaterialValidationError('已保留的未附声明缺少原声明或摘要不一致')
-        scope = json.loads(archive.read_text(encoding='utf-8-sig'))
-        if data['nodes'] or data['unavailable'] != independent_absences(scope, expected):
-            raise MaterialValidationError('已保留的未附声明与原声明不一致')
     return data
 
 
 def search(package, query, component):
     """在已确认合同组成中返回原始锚点和MD行号；命中不自动判定相同或撤销差异。"""
-    data=verify(package)
-    if not data['confirmed'] or component not in COMPONENTS or not plain(query): raise MaterialValidationError('检索须限定已确认合同组成及非空查询')
+    data=verify(package, check_node_files=False, check_filter_evidence=False)
     allowed={b for n in data['nodes'] if n['component']==component for b in n['block_ids']}
+    if not allowed or not plain(query): raise MaterialValidationError('检索须限定已确认合同节点及非空查询')
     selected=[b for b in data['blocks'] if b['id'] in allowed]
     target=plain(query);hits=[]
     for i,b in enumerate(selected):
@@ -362,7 +468,8 @@ def search(package, query, component):
                     hits.append({'block_ids':ids.copy(),'md_lines':[b['md_lines'][0],end['md_lines'][1]],'page':b.get('page')})
                 break
             if len(joined)>max(1000,len(target)*3): break
-    return {'query':query,'component':component,'reading_sha256':data['reading_sha256'],'hits':hits}
+    return {'query':query,'component':component,'reading_sha256':data['reading_sha256'],
+            'scope_confirmed':scope_confirmed(data, component),'hits':hits}
 
 
 def main():
@@ -386,6 +493,7 @@ def main():
             if data['scope_adjustments']:
                 log('目录已自动整理或降级，按目录状态继续阅读正文','materials.scope_adjusted','WARN',
                     adjustments=len(data['scope_adjustments']),confirmed=data['confirmed'],
+                    scope_gaps=len(data.get('scope_gaps', [])), nodes=len(data['nodes']),
                     retained_absences=sum(a['action']=='retain_independent_absence' for a in data['scope_adjustments']))
             log('阅读材料与MD页号导航已保存','materials.written',blocks=len(data['blocks']),nodes=len(data['nodes']),confirmed=data['confirmed'])
         return 0

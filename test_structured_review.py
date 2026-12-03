@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from structured_workflow import empty_report, material_reader, review, validate_packages, reconcile_reverse
+from structured_workflow import filter_materials, merge_reports, pending_reverse_candidates, validate_reverse
 from fill_filter import discover_evidence,filter_report
 from test_fill_filter import report,write_contract
 
@@ -64,11 +65,13 @@ class MaterialTests(unittest.TestCase):
             package = root/'package'
             index = module.build(extract, package, scope_file)
             self.assertFalse(index['confirmed'])
-            self.assertEqual(index['nodes'], [])
+            self.assertEqual([n['component'] for n in index['nodes']], ['协议书'])
+            self.assertEqual(set(index['scope_gaps']), {'专用条款', '附件'})
             self.assertEqual(module.verify(package)['unavailable'], scope['unavailable'])
             self.assertEqual(index['scope_adjustments'][-1],
                              {'action': 'retain_independent_absence', 'component': '通用条款'})
-            with self.assertRaisesRegex(ValueError, '已确认合同组成'):
+            self.assertTrue(module.search(package, '合同协议书', '协议书')['scope_confirmed'])
+            with self.assertRaisesRegex(ValueError, '已确认合同节点'):
                 module.search(package, '材料表', '附件')
 
             altered = deepcopy(index)
@@ -101,6 +104,72 @@ class MaterialTests(unittest.TestCase):
                     write_json(scope_file, candidate)
                     module.build(extract, destination, scope_file)
                     self.assertEqual(module.verify(destination)['unavailable'], [])
+
+    def test_filter_uses_verified_template_nodes_with_contract_index_missing(self):
+        module = material_reader(SKILL)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            template, extraction = pdf_fixture(root, 'template', pages=[
+                (2, '合同协议书\n规格：<u>24</u>件'), (3, '详见通用合同条款'),
+                (4, '专用合同条款'), (5, '附件二：材料表'),
+            ])
+            contract = root/'signed.docx'
+            write_contract(contract, '规格：36件')
+            scope = root/'scope.json'
+            write_json(scope, scope_with_cross_component_overlap(module, extraction))
+            package = root/'materials/template'
+            index = module.build(extraction, package, scope)
+            # 过滤只消费原提取与范围绑定证据，阅读用节点MD可以由宿主另行恢复。
+            (package/index['nodes'][0]['file']).write_text('损坏的阅读视图', encoding='utf-8')
+            self.assertTrue(module.search(package, '规格', '协议书')['scope_confirmed'])
+            args = SimpleNamespace(out=root, skill=SKILL, template=template, contract=contract)
+            evidence, indices = filter_materials(args)
+            self.assertEqual(list(indices), ['template'])
+            self.assertEqual(evidence, package/'confirmed-evidence/template.md')
+            data = report('规格：24件', '规格：36件')
+            data['differences'][0]['template_location'] = {'block': 'B000002'}
+            final, _ = filter_report(data, evidence, contract)
+            self.assertEqual(len(final['exclusions']), 1)
+            data['differences'][0]['template_location'] = {'block': 'B000003'}
+            final, _ = filter_report(data, evidence, contract)
+            self.assertEqual(len(final['differences']), 1)
+
+    def test_cross_page_anchors_bound_filter_and_pending_quote(self):
+        module = material_reader(SKILL)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, extraction = pdf_fixture(root, pages=[
+                (2, '合同协议书\n规格：<u>24</u>'), (3, '件，按期交付。'),
+            ])
+            scope = root/'scope.json'
+            scope_json = {
+                'confirmed': True,
+                'nodes': [{'id': 'agreement', 'title': '协议书', 'component': '协议书',
+                           'status': '正文已提取', 'start': 'B000001', 'end': 'B000003',
+                           'expected_pages': [2, 3]}],
+                'unavailable': [],
+            }
+            write_json(scope, scope_json)
+            package = root/'package'
+            index = module.build(extraction, package, scope)
+            contract = root/'signed.docx'
+            write_contract(contract, '规格：36件，按期交付。')
+            original = '规格：24件，按期交付。'
+            data = report(original, '规格：36件，按期交付。')
+            location = {'block_ids': ['B000002', 'B000003']}
+            data['differences'][0]['template_location'] = location
+            final, _ = filter_report(data, package/index['filter_evidence_file'], contract)
+            self.assertEqual(len(final['exclusions']), 1)
+
+            data = empty_report()
+            data['pending'] = [dict(id='p1', component='协议书', clause='交付约定',
+                                    description='回查是否缺少', candidate_kind='clause_deleted',
+                                    candidate_quote=original, template_location=location)]
+            candidates = pending_reverse_candidates(data, module, {'template': index, 'contract': index})
+            self.assertEqual(candidates['p1']['template_location']['block_ids'], location['block_ids'])
+            self.assertEqual(candidates['p1']['template_location']['page'], 2)
+            data['pending'][0]['template_location'] = {'block_ids': ['B000001', 'B000003']}
+            self.assertEqual(pending_reverse_candidates(data, module, {'template': index, 'contract': index}), {})
 
     def test_search_cli_saves_receipt_without_query_in_logs(self):
         module=material_reader(SKILL)
@@ -204,6 +273,54 @@ class EvidenceTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_paired_text_uses_two_verified_anchors_and_extra_search_is_allowed(self):
+        module = material_reader(SKILL)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            indices = {}
+            originals = {'template': '提交书面通知。', 'contract': '提交书面和电子通知。'}
+            for side, original in originals.items():
+                _, extract = pdf_fixture(root, side, [(2, '合同协议书'), (3, '通用条款'), (4, '专用条款'),
+                                                       (5, original), (6, '附件三：保函格式')])
+                scope = scope_for(module, extract)
+                scope['nodes'].append({'id': 'title-only', 'component': '附件', 'title': '保函格式',
+                                       'status': '仅标题', 'start': 'B000005', 'end': 'B000005',
+                                       'expected_pages': [6]})
+                scope_file = root/f'{side}.scope.json'
+                write_json(scope_file, scope)
+                module.build(extract, root/f'{side}-package', scope_file)
+                indices[side] = module.verify(root/f'{side}-package')
+            before = report(originals['template'], originals['contract'])
+            change = before['differences'][0]
+            change.update(kind='clause_added', component='附件')
+            receipt = {'id': change['id'], 'side': 'template', 'component': '附件', 'decision': 'confirmed',
+                       'reason': '同一位置原文存在局部改写', 'change_scope': 'paired_text',
+                       'searched_nodes': ['part5'], 'searches': [module.search(root/'template-package', '书面通知', '附件')],
+                       'evidence': {f'{s}_{key}': value for s, original in originals.items()
+                                    for key, value in [('location', {'block': 'B000004', 'page': 5}), ('quote', original)]}}
+            write_json(root/'reverse_checks.json', {'checks': [receipt]})
+            result, audit = reconcile_reverse(root, module, indices, before, before)
+            self.assertEqual(result['differences'][0]['kind'], 'fixed_change')
+            self.assertEqual(audit[0]['action'], 'reverse_paired_text_confirmed')
+            invalid = deepcopy(receipt)
+            invalid['evidence']['template_location']['block'] = 'B000005'
+            with self.assertRaisesRegex(ValueError, '双侧定位'):
+                validate_reverse(root, module, indices, before, before, [invalid])
+
+            change['kind'] = 'attachment_added'
+            receipt.pop('change_scope')
+            receipt['searched_nodes'] = ['part5', 'title-only', 'part2']
+            validate_reverse(root, module, indices, before, before, [receipt])
+            receipt['searched_nodes'].remove('title-only')
+            with self.assertRaisesRegex(ValueError, '全部节点'):
+                validate_reverse(root, module, indices, before, before, [receipt])
+            for index in indices.values():
+                index['extraction_status'] = 'complete'
+            complete = empty_report()
+            complete['status'] = 'complete'
+            combined, _ = merge_reports({'attachments': complete}, indices, module)
+            self.assertEqual(combined['status'], 'complete')
+
     def exercise(self, bad_receipt=False, partial=False, attachment_status=None):
         module=material_reader(SKILL)
         with tempfile.TemporaryDirectory() as tmp:

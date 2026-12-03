@@ -183,7 +183,8 @@ async def run_review(args, cleanup):
                     'tool.started', 'tool.completed', 'tool.failed', 'tool.timeout', 'tool.cancelled', 'skill.child_event',
                     'review.waiting', 'review.budget_rejected', 'structured.stage_started',
                     'structured.stage_finished', 'structured.stage_skipped', 'structured.format_degraded',
-                    'structured.host_timing', 'structured.reverse_candidates', 'structured.reverse_reconciled',
+                    'structured.host_timing', 'structured.materials_available', 'structured.reverse_candidates',
+                    'structured.reverse_reconciled', 'fill_filter.evidence_discovered',
                     'fill_filter.started', 'fill_filter.completed', 'fill_filter.failed',
                     'delivery.completed', 'delivery.missing', 'review.failed', 'review.timeout', 'review.cancelled',
                     'final_review.started', 'final_review.completed', 'final_review.skipped', 'final_review.invalid_response',
@@ -514,6 +515,7 @@ async def run_review(args, cleanup):
         log(3, "有限补交后仍未完成：" + reasons[delivery_state] + "；请查看本次目录agent-final文件及中间产物", "delivery.missing", "ERROR", delivery_state=delivery_state)
         return 1
     evidence = None
+    contract_blocks = {}
     try:
         log(3, "开始核对候选差异的模板填写范围", "fill_filter.started")
         run_path = args.out / "run.json"
@@ -523,21 +525,20 @@ async def run_review(args, cleanup):
         discovery = {}
         explicit=getattr(args,'template_evidence',None)
         if getattr(args,'structured_review',False):
-            from structured_workflow import validate_packages
-            evidence = None
-            try:
-                _,indices=validate_packages(args, require_confirmed=False)
-                material_state=json.loads((args.out/'materials-state.json').read_text(encoding='utf-8'))
-                if indices['template']['confirmed']:
-                    evidence=args.out/material_state['template']['path']/indices['template']['filter_evidence_file']
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
-            discovery={'evidence_discovery':'confirmed_scope_bound' if evidence else 'scope_unavailable','evidence_groups':int(bool(evidence))}
+            from structured_workflow import filter_materials
+            evidence, indices = filter_materials(args)
+            contract_blocks = {b['id']: b for b in indices.get('contract', {}).get('blocks', [])}
+            discovery = {
+                'evidence_discovery': 'confirmed_scope_bound' if evidence and indices['template']['confirmed']
+                else 'verified_nodes' if evidence else 'scope_unavailable',
+                'evidence_groups': int(bool(evidence)), 'contract_index_available': 'contract' in indices,
+            }
         else:
             evidence = explicit or discover_evidence(args.out, args.template, discovery, args.skill)
         if discovery:
             log(3, "模板证据已按原件、范围与内容分组核对", "fill_filter.evidence_discovered", **discovery)
-        stats = finalize(args.out, args.contract, evidence, getattr(args, "confirmed_blank_fields", None), args.skill)
+        stats = finalize(args.out, args.contract, evidence, getattr(args, "confirmed_blank_fields", None), args.skill,
+                         contract_blocks=contract_blocks)
         if getattr(args,'structured_review',False) and stats['evidence_status']!='available':
             report=json.loads((args.out/'comparison.json').read_text(encoding='utf-8'))
             report['status']='partial'
@@ -571,7 +572,8 @@ async def run_review(args, cleanup):
         evidence = None
         log(3,'已保留部分报告，填写过滤缺口已写入coverage','fill_filter.degraded','WARN')
     report_path = args.out / 'comparison.json'
-    ledger = await review_once(report, evidence, args, model, log, args.timeout-(monotonic()-start))
+    ledger = await review_once(report, evidence, args, model, log, args.timeout-(monotonic()-start),
+                               contract_blocks=contract_blocks)
     repaired = balance_report_quotes(report)
     log(3, '已核对最终引文的成对下划线标签', 'final_review.quotes_balanced', repaired_quotes=repaired)
     try:
