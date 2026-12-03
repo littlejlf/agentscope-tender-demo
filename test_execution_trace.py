@@ -94,7 +94,7 @@ class ExecutionTraceTests(unittest.TestCase):
             source.write_text('private-contract-text', encoding='utf-8')
             args = SimpleNamespace(template=source, contract=source, out=root / 'out',
                                    skill=Path(__file__).resolve().parent / 'skills/tender-contract-compare',
-                                   max_iters=1, timeout=10, debug_snapshot=True, model='fixture-model', base_url='https://example.invalid')
+                                   max_iters=1, timeout=10, model='fixture-model', base_url='https://example.invalid')
             usage = SimpleNamespace(input_tokens=10, output_tokens=5)
 
             class Model:

@@ -272,7 +272,7 @@ async def run_review(args, cleanup):
 
     tool_requests = {}
     snapshot = None
-    if getattr(args, 'debug_snapshot', False):
+    if getattr(args, 'debug_snapshot', True):
         snapshot = ContextSnapshot(args.out / 'debug-context', api_key, log)
         snapshot.save('session.json', trace=trace, model=args.model)
         if snapshot.available:
@@ -618,7 +618,7 @@ def build_parser():
     parser.add_argument("--base-url", default="https://dashscope.aliyuncs.com/compatible-mode/v1")
     parser.add_argument("--max-iters", type=int, default=600)
     parser.add_argument("--timeout", type=int, default=900)
-    parser.add_argument('--debug-snapshot', action='store_true', help='在本轮目录保存本地模型与工具上下文调试快照')
+    parser.add_argument('--debug-snapshot', action=argparse.BooleanOptionalAction, default=True, help='保存本地模型与工具上下文调试快照（默认开启）')
     parser.add_argument('--structured-review',action='store_true',help='独立MD目录、按组成审查及新增删除反向核查')
     return parser
 
